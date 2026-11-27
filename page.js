@@ -1,6 +1,6 @@
 // Serialized by chrome.scripting.executeScript and run in the tab's isolated world.
 // Keep it self-contained: it cannot use imports or module-level variables.
-// Commands: init, prepare, read (value 'snapshot' after a frame), scroll, restore, ui.
+// Commands: init, prepare, read (value 'snapshot' after a frame), scroll, up, restore, ui.
 // Returns {error} instead of throwing.
 export function pageCommand(command, value) {
   const KEY = '__chatgptViewportCapture';
@@ -21,12 +21,16 @@ export function pageCommand(command, value) {
   const WATCHDOG_MS = 15000; // undo page changes if the extension stops sending commands
   const root = document.scrollingElement || document.documentElement;
 
-  // The conversation's own scroll panel. Current UI: a marked element. Otherwise the
-  // nearest ancestor of the content that scrolls vertically and contains all of it.
-  // Short chats may not scroll yet.
+  // ChatGPT keeps the previously open chat in the page, hidden (zero size) and ahead
+  // of the current one, so only elements that are actually laid out count.
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+
+  // The conversation's own scroll panel. Current UI: the marked element around the
+  // content. Otherwise the nearest ancestor of the content that scrolls vertically
+  // and contains all of it. Short chats may not scroll yet.
   function findContainer(first, last) {
-    const known = document.querySelector(SCROLLER);
-    if (known && known.contains(first)) return known;
+    const known = first.closest(SCROLLER);
+    if (known) return known;
     let fallback = null;
     for (let el = last; el && el !== root && el !== document.body; el = el.parentElement) {
       if (!el.contains(first) || !/auto|scroll|overlay/.test(getComputedStyle(el).overflowY)) continue;
@@ -223,9 +227,8 @@ export function pageCommand(command, value) {
     // below it is padding, e.g. when the transcript stretches in a short chat.
     // Otherwise: from the first to the last message.
     let area = null;
-    const transcript = document.querySelector(TRANSCRIPT);
-    if (transcript?.contains(rendered[0])) {
-      for (let e = rendered[0].parentElement; e && e !== transcript; e = e.parentElement) {
+    if (s.transcript?.contains(rendered[0])) {
+      for (let e = rendered[0].parentElement; e && e !== s.transcript; e = e.parentElement) {
         const r = e.getBoundingClientRect();
         if (r.height > 0) area = r;
       }
@@ -258,7 +261,9 @@ export function pageCommand(command, value) {
     clearTimeout(s.timer);
     for (const [el, [v, priority]] of s.hidden) el.style.setProperty('visibility', v, priority);
     s.hidden.clear();
-    if (s.el.isConnected) s.el.scrollTo({top: s.originalTop, left: s.originalLeft, behavior: 'instant'});
+    // Older messages load in above during capture, so keep the same distance from the bottom.
+    const top = Math.max(0, s.el.scrollHeight - (s.originalTotal - s.originalTop));
+    if (s.el.isConnected) s.el.scrollTo({top, left: s.originalLeft, behavior: 'instant'});
     if (globalThis[KEY] === s) delete globalThis[KEY];
   }
 
@@ -270,8 +275,8 @@ export function pageCommand(command, value) {
     if (command === 'init') {
       if (globalThis[KEY]) restore(globalThis[KEY]);
       // The column: the transcript element (current UI) or the union of messages.
-      const transcript = document.querySelector(TRANSCRIPT);
-      const units = transcript ? [transcript] : [...document.querySelectorAll(TURN)];
+      const transcript = [...document.querySelectorAll(TRANSCRIPT)].find(shown) || null;
+      const units = transcript ? [transcript] : [...document.querySelectorAll(TURN)].filter(shown);
       if (!units.length) throw new Error('Could not find the conversation on this page');
       const el = findContainer(units[0], units.at(-1));
       let left = Infinity, right = -Infinity;
@@ -281,7 +286,7 @@ export function pageCommand(command, value) {
       }
       if (!(right > left)) throw new Error('Could not measure the conversation column');
       const s = {
-        el, originalTop: el.scrollTop, originalLeft: el.scrollLeft,
+        el, transcript, originalTop: el.scrollTop, originalLeft: el.scrollLeft, originalTotal: el.scrollHeight,
         left: left - COLUMN_PAD, right: right + COLUMN_PAD,
         vw: innerWidth, vh: innerHeight, cw: el.clientWidth, ch: el.clientHeight,
         snapshot: null, images: new Set(), hidden: new Map(), timer: 0,
@@ -289,7 +294,6 @@ export function pageCommand(command, value) {
       globalThis[KEY] = s;
       s.timer = setTimeout(() => restore(s), WATCHDOG_MS);
       placeUi(s);
-      el.scrollTo({top: 0, behavior: 'instant'});
       return {...read(s), title: document.title, dpr: devicePixelRatio, viewportWidth: innerWidth, viewportHeight: innerHeight};
     }
 
@@ -306,6 +310,17 @@ export function pageCommand(command, value) {
       throw new Error('Window or layout changed during capture');
     }
     if (command === 'scroll') s.el.scrollTo({top: value, behavior: 'instant'});
+    if (command === 'up') {
+      // Scroll up by `value` px as a person would. ChatGPT keeps a chat pinned to the
+      // bottom until it sees the user scroll up, so first send the mouse-wheel event
+      // a person's scroll makes (a script's wheel event doesn't scroll by itself).
+      const b = band(s);
+      const x = b.x + b.width / 2, y = b.y + b.height / 2;
+      const under = document.elementFromPoint(x, y);
+      (under && s.el.contains(under) ? under : s.el).dispatchEvent(new WheelEvent('wheel',
+        {deltaY: -value, clientX: x, clientY: y, bubbles: true, cancelable: true, composed: true}));
+      s.el.scrollBy({top: -value, behavior: 'instant'});
+    }
     if (command === 'prepare') {
       placeUi(s);
       const hidden = hideOverlays(s);
