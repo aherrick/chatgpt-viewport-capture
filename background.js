@@ -6,7 +6,7 @@ const LOAD_WAIT_MS = 4000;   // extra wait, at most, for turns and images in vie
 const HIDDEN_WAIT_MS = 5 * 60 * 1000; // how long to wait for a minimized or covered window
 const CLIMB_MS = 400;        // pause after each step up, so ChatGPT can load older messages
 const FIRST_STEP = 80;       // CSS px: the first step up is small (see climb)
-const TOP_QUIET_MS = 4000;   // at the top this long with nothing older loading: it's the start
+const TOP_QUIET_MS = 8000;   // at the top this long with nothing older loading: it's the start
 const CLIMB_STUCK = 6;       // steps up in a row that get no higher: give up
 const CLIMB_PUSHBACKS = 8;   // times the page may be moved back down while scrolling up
 const MOVE_RETRIES = 3;      // attempts to put the page back where a frame should be taken
@@ -121,7 +121,8 @@ async function run(j) {
     info = await page(j, 'init');
     note(j, `Found the conversation "${info.title}": ${info.total} px tall, at scrollTop ${Math.round(info.top)}; ` +
       `viewport ${info.viewportWidth}×${info.viewportHeight} at ${info.dpr}x`);
-    if (!await climb(j)) return;
+    let top = await climb(j); // the top as last seen, to check nothing older loads before frame 1
+    if (!top) return;
 
     let notAtTop = false;
     let want = 0;        // scrollTop the next frame should be taken at
@@ -162,14 +163,17 @@ async function run(j) {
       if (s.crop.width < 50 || s.crop.height < 50) throw new Error('Conversation area is too small to capture');
       if (s.hidden) note(j, `Hid ${s.hidden} element(s) drawn over the conversation (title bar, message box, fades…)`);
       // ChatGPT can move the page by itself (it threw one back to the bottom). The first
-      // frame must be the top; a later one must not be over a screen past where we scrolled.
-      if (frames.length ? s.top > want + s.height : s.top > 0.5) {
+      // frame must be the top, with nothing older loaded since scrolling up ended; a
+      // later frame must not be over a screen past where we scrolled.
+      const older = !frames.length && (s.first !== top.first || s.total > top.total + s.height / 2);
+      if (frames.length ? s.top > want + s.height : s.top > 0.5 || older) {
         if (moveTries++ < MOVE_RETRIES) {
-          note(j, `The page moved by itself to scrollTop ${Math.round(s.top)} (expected ${Math.round(want)}); ` +
-            `going back (${moveTries}/${MOVE_RETRIES})`);
+          note(j, (older ? `Older messages appeared at the top (now ${s.total} px tall)` :
+            `The page moved by itself to scrollTop ${Math.round(s.top)} (expected ${Math.round(want)})`) +
+            `; going back (${moveTries}/${MOVE_RETRIES})`);
           carry.push(...found);
           if (!frames.length) {
-            if (!await climb(j)) break;
+            if (!(top = await climb(j))) break;
           } else {
             await page(j, 'up', FIRST_STEP); // tell ChatGPT the user scrolled up, so it lets go
             await sleep(300);
@@ -303,8 +307,9 @@ async function run(j) {
 // screen at a time, pausing so ChatGPT can load older messages, until it can't go any
 // higher and nothing older loads. Jumping straight to the top doesn't work: ChatGPT
 // keeps a chat pinned to the bottom until the user scrolls up, and kept throwing the
-// page back down. A small first step is enough for it to let go. Returns false if
-// the capture was stopped; throws if the page keeps being moved back down.
+// page back down. A small first step is enough for it to let go. Returns the last
+// reading at the top, or null if the capture was stopped; throws if the page keeps
+// being moved back down.
 async function climb(j) {
   const fromBottom = r => r.total - r.top - r.height;
   const start = Date.now();
@@ -327,6 +332,14 @@ async function climb(j) {
     }
     await sleep(CLIMB_MS);
     const now = await page(j, 'read');
+    // A minimized or covered window may not load anything: wait, and don't count that time.
+    if (now.pageHidden) {
+      if (!await waitWhileHidden(j)) return null;
+      quietSince = null;
+      await ui(j, 'Scrolling up to the start of the conversation…', {progress: 0, actions: ['stop']});
+      r = await page(j, 'read');
+      continue;
+    }
     const loaded = now.total > tallest || !firsts.has(now.first);
     tallest = Math.max(tallest, now.total);
     firsts.add(now.first);
@@ -343,7 +356,7 @@ async function climb(j) {
       else if (Date.now() - quietSince >= TOP_QUIET_MS) {
         note(j, `At the top after ${seconds(Date.now() - start)}: ${now.total} px tall` +
           (now.total !== startTotal ? ` (was ${startTotal} px)` : ''));
-        return true;
+        return now;
       }
     } else {
       quietSince = null;
@@ -364,7 +377,7 @@ async function climb(j) {
     }
     r = now;
   }
-  return false;
+  return null;
 }
 
 // Wait for a minimized or covered capture window to come back. The icon shows WAIT
