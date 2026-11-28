@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Package the extension
+        run: |
+          TAG="v$(jq -r .version manifest.json)-build.$GITHUB_RUN_NUMBER"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          zip "chatgpt-viewport-capture-$TAG.zip" manifest.json *.js *.html
+
+      - name: Publish a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$TAG" chatgpt-viewport-capture-*.zip
+          --title "$TAG"
+          --notes "Unzip, open edge://extensions (or chrome://extensions), turn on Developer mode, choose Load unpacked and select the unzipped folder."

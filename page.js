@@ -154,7 +154,7 @@ export function pageCommand(command, value) {
       </style>
       <div class="card"><div class="row"><span class="dot"></span><span class="text"></span></div>
         <div class="bar"><div class="fill"></div></div>
-        <div class="actions"><button data-a="stop">Stop</button><button data-a="show">Show ZIP</button><button data-a="close">Close</button></div>
+        <div class="actions"><button data-a="stop">Stop</button><button data-a="show">Show files</button><button data-a="close">Close</button></div>
       </div>`;
       host.shadowRoot.addEventListener('click', event => {
         const action = event.target.closest('button')?.dataset.a;

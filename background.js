@@ -12,7 +12,6 @@ const CLIMB_PUSHBACKS = 8;   // times the page may be moved back down while scro
 const MOVE_RETRIES = 3;      // attempts to put the page back where a frame should be taken
 const STALE_RETRIES = 8;     // retries when a frame comes back identical to the previous one
 const MAX_FRAMES = 500;
-const MAX_BYTES = 1024 ** 3; // stop well before the ZIP format's 4 GiB limit
 const DEFAULT_TITLE = 'Capture conversation (click again to stop)';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let job = null;
@@ -37,33 +36,49 @@ chrome.tabs.onUpdated.addListener((id, change) => {
 });
 chrome.tabs.onRemoved.addListener(id => { if (job?.tabId === id) stop(job, 'Tab closed'); });
 
-// Free each ZIP once its download ends. Registered at top level so it still runs
-// if the service worker was restarted after the download began.
-const downloadTabs = new Map(); // downloadId -> tabId, for reporting failures
+// Free each file's memory once its download ends. Registered at top level so it
+// still runs if the service worker was restarted after the download began.
+const downloads = new Map(); // downloadId -> {tabId, name}, for reporting failures
 chrome.downloads.onChanged.addListener(async delta => {
   const state = delta.state?.current;
   if (state !== 'complete' && state !== 'interrupted') return;
   const [item] = await chrome.downloads.search({id: delta.id});
   if (!item?.url?.startsWith('blob:' + chrome.runtime.getURL(''))) return;
-  const tabId = downloadTabs.get(delta.id);
-  downloadTabs.delete(delta.id);
-  if (state === 'interrupted' && tabId) await status(tabId, '!', `ZIP download failed: ${item.error || 'interrupted'}`);
+  const saved = downloads.get(delta.id);
+  downloads.delete(delta.id);
+  if (state === 'interrupted' && saved) {
+    await status(saved.tabId, '!', `Could not save ${saved.name}: ${item.error || 'interrupted'}`);
+    if (job?.tabId === saved.tabId) note(job, `Could not save ${saved.name}: ${item.error || 'interrupted'}`);
+  }
   await tidyOffscreen({type: 'release', url: item.url});
 });
 
 // Buttons on the in-page progress card.
-const zipForTab = new Map(); // tabId -> downloadId of its last ZIP
+const lastFile = new Map(); // tabId -> downloadId of the last file saved, to show its folder
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (message?.target !== 'capture-ui' || !sender.tab) return;
   if (message.action === 'stop' && job?.tabId === sender.tab.id) stop(job, 'Stopped by user');
-  if (message.action === 'show' && zipForTab.has(sender.tab.id)) chrome.downloads.show(zipForTab.get(sender.tab.id));
+  if (message.action === 'show' && lastFile.has(sender.tab.id)) chrome.downloads.show(lastFile.get(sender.tab.id));
 });
+
+// Save one file (a Blob URL from the offscreen page) into this capture's folder.
+async function save(j, name, url) {
+  let id;
+  try {
+    id = await chrome.downloads.download({url, filename: j.folder + name, saveAs: false, conflictAction: 'uniquify'});
+  } catch (error) {
+    await tidyOffscreen({type: 'release', url});
+    throw new Error(`Could not save ${name}: ${error.message}`);
+  }
+  downloads.set(id, {tabId: j.tabId, name});
+  lastFile.set(j.tabId, id);
+}
 
 function stop(j, reason) {
   j.stopped ||= reason;
 }
 
-// Capture log: saved in the ZIP as capture-log.txt and echoed to the service
+// Capture log: saved as capture-log.txt and echoed to the service
 // worker console (edge://extensions > service worker) while it runs.
 function note(j, text) {
   const line = `${((Date.now() - j.t0) / 1000).toFixed(1).padStart(6)}s  ${text}`;
@@ -110,17 +125,19 @@ async function run(j) {
   let info = null;
   let complete = false; // reached the bottom
   let reason = null;    // why the result is partial; null means complete
-  let bytes = 0;
   try {
     note(j, `Started on ${j.url} (extension ${chrome.runtime.getManifest().version}, ${new Date(j.t0).toISOString()})`);
     await status(j.tabId, '...', 'Capturing; click again to stop');
     await ui(j, 'Starting capture…', {progress: 0, actions: ['stop']});
     await ensureOffscreen();
-    await offscreen({type: 'start', jobId: j.id});
     if (!await verify(j)) return;
     info = await page(j, 'init');
+    const d = new Date(j.t0), pad = n => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+    const title = info.title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'conversation';
+    j.folder = `ChatGPT-Capture/${title}_${stamp}/`;
     note(j, `Found the conversation "${info.title}": ${info.total} px tall, at scrollTop ${Math.round(info.top)}; ` +
-      `viewport ${info.viewportWidth}×${info.viewportHeight} at ${info.dpr}x`);
+      `viewport ${info.viewportWidth}×${info.viewportHeight} at ${info.dpr}x; saving to Downloads/${j.folder}`);
     let top = await climb(j); // the top as last seen, to check nothing older loads before frame 1
     if (!top) return;
 
@@ -128,12 +145,12 @@ async function run(j) {
     let want = 0;        // scrollTop the next frame should be taken at
     let moveTries = 0;
     let lastTop = -1;
-    let lastCrc = null;  // checksum of the previous frame's pixels
+    let lastHash = null; // checksum of the previous frame's pixels
     let staleTries = 0;
     const carry = [];    // images found in a pass that had to be retried
     const gapRisk = [];  // frames that may not overlap the previous one
     while (await verify(j)) {
-      if (frames.length >= MAX_FRAMES || bytes >= MAX_BYTES) {
+      if (frames.length >= MAX_FRAMES) {
         reason = `Size limit reached (${frames.length} frames)`;
         break;
       }
@@ -201,21 +218,22 @@ async function run(j) {
         }
         if (!await verify(j)) break; // the tab changed while capturing: discard
         const file = String(frames.length + 1).padStart(4, '0') + '.png';
-        const out = await offscreen({type: 'add', jobId: j.id, file, dataUrl, crop: s.crop, viewportWidth: info.viewportWidth});
+        const out = await offscreen({type: 'crop', dataUrl, crop: s.crop, viewportWidth: info.viewportWidth});
         // The page scrolled, so identical pixels mean the screen wasn't redrawn
         // (the page's own checks can't see that): drop the frame and try again.
-        if (out.crc === lastCrc && staleTries < STALE_RETRIES) {
-          await offscreen({type: 'dropLast', jobId: j.id, file});
+        if (out.hash === lastHash && staleTries < STALE_RETRIES) {
+          await tidyOffscreen({type: 'release', url: out.url});
           staleTries++;
           note(j, `${file} came out identical to the previous frame although the page scrolled (screen not redrawn); retaking (${staleTries}/${STALE_RETRIES})`);
           carry.push(...found);
           await sleep(1000);
           continue;
         }
-        const stale = out.crc === lastCrc;
+        const stale = out.hash === lastHash;
         if (stale) note(j, `${file} is still identical to the previous frame after ${STALE_RETRIES} retries; keeping it, marked sameAsPrevious`);
         staleTries = 0;
-        lastCrc = out.crc;
+        lastHash = out.hash;
+        await save(j, file, out.url);
         // Measured, not assumed: how much of the previous frame this one repeats.
         const overlap = frames.length && s.moved !== null ? Math.round(s.visible - s.moved) : null;
         frames.push({
@@ -234,7 +252,6 @@ async function run(j) {
           (unmeasured ? ', overlap could not be measured (the page jumped?)' : '') +
           (s.unrendered ? `, ${s.unrendered} px not rendered` : '') +
           (s.pendingImages ? `, ${s.pendingImages} image(s) still loading` : ''));
-        bytes += out.bytes;
         lastTop = s.top;
         moveTries = 0;
       }
@@ -247,10 +264,11 @@ async function run(j) {
         try {
           const got = await inject(j, pageFetchImage, [image.src]);
           const n = images.filter(i => i.afterFrame === frame + '.png').length + 1;
-          const out = await offscreen({type: 'addImage', jobId: j.id, base: `${frame}_image${n}`, dataUrl: got.dataUrl});
-          images.push({file: out.file, afterFrame: frame + '.png', role: image.role, width: out.width, height: out.height, via: got.via});
-          note(j, `${out.file}: ${image.role || 'unknown'} image, ${out.width ?? '?'}×${out.height ?? '?'} px, via ${got.via}`);
-          bytes += out.bytes;
+          const out = await offscreen({type: 'image', dataUrl: got.dataUrl});
+          const file = `${frame}_image${n}.${out.ext}`;
+          await save(j, file, out.url);
+          images.push({file, afterFrame: frame + '.png', role: image.role, width: out.width, height: out.height, via: got.via});
+          note(j, `${file}: ${image.role || 'unknown'} image, ${out.width ?? '?'}×${out.height ?? '?'} px, via ${got.via}`);
         } catch (error) {
           imageErrors.push({afterFrame: frame + '.png', role: image.role, error: error.message});
           note(j, `Image after ${frame}.png could not be saved: ${error.message}`);
@@ -294,11 +312,11 @@ async function run(j) {
     try { await page(j, 'restore'); } catch { /* Tab closed or navigated away. */ }
     job = null;
     try {
-      await exportZip(j, frames, images, imageErrors, info, reason);
+      await finish(j, frames, images, imageErrors, info, reason);
     } catch (error) {
-      console.error('Export failed', error);
-      await status(j.tabId, '!', `Error saving ZIP: ${error.message}`);
-      await ui(j, `Error saving ZIP: ${error.message}`, {tone: 'error', actions: ['close'], final: true});
+      console.error('Saving failed', error);
+      await status(j.tabId, '!', `Error saving files: ${error.message}`);
+      await ui(j, `Error saving files: ${error.message}`, {tone: 'error', actions: ['close'], final: true});
     }
   }
 }
@@ -411,23 +429,20 @@ async function waitWhileHidden(j) {
   }
 }
 
-async function exportZip(j, frames, images, imageErrors, info, reason) {
+// The frames and images are already saved; add manifest.json, capture-log.txt and,
+// if the capture is partial, PARTIAL.txt saying why.
+async function finish(j, frames, images, imageErrors, info, reason) {
   if (!frames.length) {
-    await tidyOffscreen({type: 'discard', jobId: j.id});
+    await tidyOffscreen({type: 'idle'});
     const text = `${reason || 'Stopped'}: nothing captured`;
     await status(j.tabId, reason?.startsWith('Error') ? '!' : 'STOP', text);
     await ui(j, text, {tone: reason?.startsWith('Error') ? 'error' : 'warn', actions: ['close'], final: true});
     return;
   }
-  const now = new Date();
-  const pad = n => String(n).padStart(2, '0');
-  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-  const title = (info?.title || '').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'conversation';
-  const filename = `ChatGPT-Capture/${title}_${stamp}${reason ? '_PARTIAL' : ''}.zip`;
   const manifest = {
     title: info?.title || '',
     url: j.url,
-    capturedAt: now.toISOString(),
+    capturedAt: new Date(j.t0).toISOString(),
     status: reason ? 'partial' : 'complete',
     ...(reason ? {reason} : {}),
     order: 'Frames are numbered top to bottom. Each overlaps the previous one by about ' +
@@ -442,23 +457,15 @@ async function exportZip(j, frames, images, imageErrors, info, reason) {
     images,
     ...(imageErrors.length ? {imageErrors} : {}),
   };
-  await status(j.tabId, 'ZIP', 'Building ZIP');
-  await ui(j, 'Building ZIP…', {progress: 1});
-  note(j, `Saving ${filename}`);
-  const {url} = await offscreen({type: 'finish', jobId: j.id, manifest, log: j.log.join('\r\n') + '\r\n'});
-  let id;
-  try {
-    id = await chrome.downloads.download({url, filename, saveAs: false, conflictAction: 'uniquify'});
-  } catch (error) {
-    await tidyOffscreen({type: 'release', url});
-    throw error;
-  }
-  downloadTabs.set(id, j.tabId);
-  zipForTab.set(j.tabId, id);
+  const text = async (name, value, mime) => save(j, name, (await offscreen({type: 'text', text: value, mime})).url);
+  if (reason) await text('PARTIAL.txt', `This capture is partial: ${reason}\r\nSee manifest.json and capture-log.txt.\r\n`, 'text/plain');
+  await text('manifest.json', JSON.stringify(manifest, null, 2), 'application/json');
+  note(j, `Saved to Downloads/${j.folder}`);
+  await text('capture-log.txt', j.log.join('\r\n') + '\r\n', 'text/plain');
   const saved = `${frames.length} frame${frames.length === 1 ? '' : 's'}` +
     (images.length ? ` + ${images.length} image${images.length === 1 ? '' : 's'}` : '') +
     (imageErrors.length ? ` (${imageErrors.length} image${imageErrors.length === 1 ? '' : 's'} could not be saved)` : '');
-  await status(j.tabId, reason ? 'PART' : 'OK', `${reason ? `Partial (${reason})` : 'Complete'}: ${saved} saved to ${filename}`);
+  await status(j.tabId, reason ? 'PART' : 'OK', `${reason ? `Partial (${reason})` : 'Complete'}: ${saved} saved to Downloads/${j.folder}`);
   await ui(j, reason ? `Partial: ${reason}. Saved ${saved}.` : `Done. Saved ${saved}.`,
     {progress: 1, tone: reason || imageErrors.length ? 'warn' : 'ok', actions: ['show', 'close'], final: true});
 }
@@ -478,7 +485,7 @@ function ensureOffscreen() {
     if (!existing.length) {
       await chrome.offscreen.createDocument({
         url: 'offscreen.html', reasons: ['BLOBS'],
-        justification: 'Crop screenshots and build the ZIP download locally',
+        justification: 'Crop screenshots locally and hold them until they are downloaded',
       });
     }
   });
