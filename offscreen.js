@@ -1,6 +1,7 @@
 // Hidden extension page. A service worker can't create Blob URLs, which downloads of
 // anything over ~2 MB need, so frames are cropped here and each file is held as a
-// Blob URL until its download finishes.
+// Blob URL until its download finishes. A service worker has no clipboard either, so
+// the folder path is copied here at the end.
 const urls = new Set(); // Blob URLs whose downloads have not finished yet
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -25,6 +26,9 @@ async function handle(message) {
       return image(message);
     case 'text':
       return {url: keep(new Blob([message.text], {type: message.mime}))};
+    case 'copy':
+      copy(message.text);
+      return {};
     case 'release':
       URL.revokeObjectURL(message.url);
       urls.delete(message.url);
@@ -33,6 +37,19 @@ async function handle(message) {
       return {idle: urls.size === 0};
   }
   throw new Error(`Unknown request: ${message.type}`);
+}
+
+// navigator.clipboard only works in a focused page, which this hidden one never is.
+// Copying a selected textarea works anywhere, given the clipboardWrite permission.
+function copy(text) {
+  const area = document.body.appendChild(document.createElement('textarea'));
+  try {
+    area.value = text;
+    area.select();
+    if (!document.execCommand('copy')) throw new Error('The browser did not allow copying');
+  } finally {
+    area.remove();
+  }
 }
 
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));

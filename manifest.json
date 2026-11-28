@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Viewport Capture",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Capture a ChatGPT conversation as ordered, cropped PNG screenshots saved to a folder in Downloads.",
   "minimum_chrome_version": "120",
-  "permissions": ["activeTab", "scripting", "downloads", "offscreen"],
+  "permissions": ["activeTab", "scripting", "downloads", "offscreen", "clipboardWrite"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Capture conversation (click again to stop)" }
 }

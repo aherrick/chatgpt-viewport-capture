@@ -62,6 +62,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 });
 
 // Save one file (a Blob URL from the offscreen page) into this capture's folder.
+// Returns its download ID.
 async function save(j, name, url) {
   let id;
   try {
@@ -72,6 +73,18 @@ async function save(j, name, url) {
   }
   downloads.set(id, {tabId: j.tabId, name});
   lastFile.set(j.tabId, id);
+  return id;
+}
+
+// The full local path of the folder a saved file is in. The browser picks where a
+// download goes just after it starts, and its filename is empty until then.
+async function folderOf(downloadId) {
+  for (const until = Date.now() + 5000; ;) {
+    const [item] = await chrome.downloads.search({id: downloadId});
+    if (item?.filename) return item.filename.replace(/[\\/][^\\/]*$/, '');
+    if (!item || item.state === 'interrupted' || Date.now() > until) throw new Error('The browser did not say where the files were saved');
+    await sleep(100);
+  }
 }
 
 function stop(j, reason) {
@@ -430,7 +443,8 @@ async function waitWhileHidden(j) {
 }
 
 // The frames and images are already saved; add manifest.json, capture-log.txt and,
-// if the capture is partial, PARTIAL.txt saying why.
+// if the capture is partial, PARTIAL.txt saying why. Then copy the folder's full path
+// to the clipboard.
 async function finish(j, frames, images, imageErrors, info, reason) {
   if (!frames.length) {
     await tidyOffscreen({type: 'idle'});
@@ -461,12 +475,20 @@ async function finish(j, frames, images, imageErrors, info, reason) {
   if (reason) await text('PARTIAL.txt', `This capture is partial: ${reason}\r\nSee manifest.json and capture-log.txt.\r\n`, 'text/plain');
   await text('manifest.json', JSON.stringify(manifest, null, 2), 'application/json');
   note(j, `Saved to Downloads/${j.folder}`);
-  await text('capture-log.txt', j.log.join('\r\n') + '\r\n', 'text/plain');
+  const log = await text('capture-log.txt', j.log.join('\r\n') + '\r\n', 'text/plain');
+  let copied = true;
+  try {
+    await copyText(await folderOf(log));
+  } catch (error) {
+    copied = false;
+    console.warn('Could not copy the folder path', error);
+  }
   const saved = `${frames.length} frame${frames.length === 1 ? '' : 's'}` +
     (images.length ? ` + ${images.length} image${images.length === 1 ? '' : 's'}` : '') +
     (imageErrors.length ? ` (${imageErrors.length} image${imageErrors.length === 1 ? '' : 's'} could not be saved)` : '');
   await status(j.tabId, reason ? 'PART' : 'OK', `${reason ? `Partial (${reason})` : 'Complete'}: ${saved} saved to Downloads/${j.folder}`);
-  await ui(j, reason ? `Partial: ${reason}. Saved ${saved}.` : `Done. Saved ${saved}.`,
+  await ui(j, (reason ? `Partial: ${reason}. Saved ${saved}.` : `Done. Saved ${saved}.`) +
+    (copied ? ' Folder path copied to the clipboard.' : ' Could not copy the folder path.'),
     {progress: 1, tone: reason || imageErrors.length ? 'warn' : 'ok', actions: ['show', 'close'], final: true});
 }
 
@@ -480,15 +502,30 @@ function withOffscreenLock(fn) {
 }
 
 function ensureOffscreen() {
-  return withOffscreenLock(async () => {
-    const existing = await chrome.runtime.getContexts({contextTypes: ['OFFSCREEN_DOCUMENT']});
-    if (!existing.length) {
-      await chrome.offscreen.createDocument({
-        url: 'offscreen.html', reasons: ['BLOBS'],
-        justification: 'Crop screenshots locally and hold them until they are downloaded',
-      });
-    }
-  });
+  return withOffscreenLock(openOffscreen);
+}
+
+async function openOffscreen() {
+  const existing = await chrome.runtime.getContexts({contextTypes: ['OFFSCREEN_DOCUMENT']});
+  if (!existing.length) {
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html', reasons: ['BLOBS', 'CLIPBOARD'],
+      justification: 'Crop screenshots locally, hold them until they are downloaded, and copy their folder path',
+    });
+  }
+}
+
+// A service worker has no clipboard, so the offscreen document copies the text. It
+// may have closed since the last download finished: open it again for this.
+async function copyText(text) {
+  try {
+    await withOffscreenLock(async () => {
+      await openOffscreen();
+      await offscreen({type: 'copy', text});
+    });
+  } finally {
+    await tidyOffscreen({type: 'idle'});
+  }
 }
 
 function tidyOffscreen(message) {

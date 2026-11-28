@@ -16,7 +16,7 @@ Everything runs locally: no network requests, telemetry, API keys or third-party
 2. Click the toolbar icon. First it scrolls up to the start of the conversation the way you would. It goes a screen at a time, pausing while ChatGPT loads older messages, until it can't go any higher. A long chat can take a minute or more. Then it captures frames from the top down.
 3. A small card at the top of the page shows progress, and the toolbar badge shows the frame count. Stay on the tab, and don't scroll, resize or toggle the sidebar until it finishes. To keep working meanwhile, drag the ChatGPT tab into its own window and keep that window at least partly visible. If the window is minimized or completely covered, the browser stops drawing it. The capture then pauses, and the icon shows **WAIT**, until the window is visible again.
 4. Click **Stop** on the card, or the toolbar icon, to stop early. Your scroll position and the page's look are restored either way.
-5. When it's done, click **Show files** on the card, or open `Downloads/ChatGPT-Capture/<title>_<date>_<time>/`.
+5. When it's done, the folder's full path is on the clipboard, replacing whatever was there. Paste it into a file picker (to attach the frames to another chat, say) or a file manager's address bar. This happens for a partial capture too, but not when nothing was saved. You can also click **Show files** on the card, or open `Downloads/ChatGPT-Capture/<title>_<date>_<time>/`.
 
 Each file is saved as soon as it's ready, so every frame shows up in the browser's download list. If your browser is set to ask where to save each file, it may ask for every frame; turn that setting off first.
 
@@ -50,10 +50,10 @@ Each file is saved as soon as it's ready, so every frame shows up in the browser
 
 ## Files
 
-- `manifest.json`: permissions `activeTab`, `scripting`, `downloads` and `offscreen`.
+- `manifest.json`: permissions `activeTab`, `scripting`, `downloads`, `offscreen` and `clipboardWrite`.
 - `background.js`: toolbar button, capture loop, status and saving.
 - `page.js`: runs in the ChatGPT tab. It finds the panel, measures the crop, hides and restores overlays, and draws the progress card.
-- `offscreen.html` / `offscreen.js`: a hidden extension page that crops each frame and holds it until its download finishes. A service worker can't create the download URLs that larger files need.
+- `offscreen.html` / `offscreen.js`: a hidden extension page that crops each frame and holds it until its download finishes, and at the end copies the folder path to the clipboard. A service worker can do neither: it can't create the download URLs that larger files need, and it has no clipboard.
 - `.github/workflows/release.yml`: on every push to `main`, packages the extension and publishes a GitHub release.
 
 ## Testing
@@ -70,6 +70,11 @@ Each file is saved as soon as it's ready, so every frame shows up in the browser
 - The expected files for a short chat and for stopping early.
 
 Version 0.5.0, which saves separate files instead of a ZIP, has only been tested against the mock so far.
+
+Version 0.5.1 copies the folder path to the clipboard. It was tested against the mock in headless Edge 159:
+- A complete capture and a partial one each left the folder's exact full path on the clipboard.
+- A capture stopped before its first frame left the clipboard alone.
+- Without the `clipboardWrite` permission, the card said the copy failed and every file was still saved.
 
 **Not tested yet:** Chrome, display scaling, zoom, light mode, very image-heavy chats, and on the real page, recovering after ChatGPT pulls the page back down.
 
