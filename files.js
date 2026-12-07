@@ -1,0 +1,154 @@
+// Files the chat created, such as an index.html it built. ChatGPT's code tool writes them
+// to /mnt/data in its sandbox, and a reply links each one as sandbox:/mnt/data/<name>.
+// The page shows these as links and file cards that carry no address, so they are found
+// through ChatGPT's own API instead, the way the page's Download button gets them.
+
+// Runs in the tab's isolated world, serialized by chrome.scripting.executeScript: keep it
+// self-contained. Reads the branch of the conversation that is shown, finds every sandbox
+// link in the replies, and asks ChatGPT for a download link to each file. ChatGPT's API
+// needs the session's access token: it is read from the page's own session endpoint and
+// sent only to chatgpt.com. onlyMessages: IDs of the replies to include (a partial
+// capture), or null for all. Returns {files, messages, via} or {error}; each file is
+// {messageId, path, title, url, name, type, fileId} or {messageId, path, title, error}.
+export async function pageChatFiles(conversationId, onlyMessages) {
+  const TURNS_PER_PAGE = 10;   // what the page itself asks for
+  const MAX_PAGES = 1000;
+  const TIMEOUT_MS = 30000;    // per request
+  // [title](sandbox:/mnt/data/index.html), [title](<sandbox:/mnt/data/a b.csv>) or a bare sandbox:/mnt/data/x.zip
+  const LINK = /\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<sandbox:([^>]+)>|\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*sandbox:([^\s)]+)|sandbox:([^\s)<>\]"'`]+)/g;
+  const cid = encodeURIComponent(conversationId);
+  const message = error => String(error?.message || error);
+  try {
+    const session = await fetch('/api/auth/session', {credentials: 'include', signal: AbortSignal.timeout(TIMEOUT_MS)});
+    const token = session.ok ? (await session.json().catch(() => null))?.accessToken : null;
+    if (!token) throw new Error('Could not read your ChatGPT session (signed out?)');
+    const get = async path => {
+      const response = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, credentials: 'include',
+        signal: AbortSignal.timeout(TIMEOUT_MS)});
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail = typeof body?.detail === 'string' ? body.detail : body?.detail?.message;
+        throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+      }
+      return body;
+    };
+
+    // The shown branch, oldest message first. The page reads it a few turns at a time,
+    // newest first; the older endpoint returns the whole tree, to walk up from the end.
+    let messages, via;
+    try {
+      const pages = [];
+      for (let before = null; ;) {
+        if (pages.length >= MAX_PAGES) throw new Error('too many pages');
+        const page = await get(`/backend-api/conversations/${cid}/messages?num_turns=${TURNS_PER_PAGE}` +
+          `&include_has_versions=true${before ? `&before=${encodeURIComponent(before)}` : ''}`);
+        if (!Array.isArray(page?.messages)) throw new Error('unexpected reply');
+        pages.push(page.messages);
+        const next = page.page_info?.start_cursor;
+        if (!page.page_info?.has_previous_page || !next || next === before) break;
+        before = next;
+      }
+      messages = pages.reverse().flat();
+      via = 'conversations/…/messages';
+    } catch (pagedError) {
+      try {
+        const tree = await get(`/backend-api/conversation/${cid}`);
+        messages = [];
+        for (let id = tree?.current_node; id && tree.mapping?.[id] && messages.length < 100000; id = tree.mapping[id].parent) {
+          if (tree.mapping[id].message) messages.push(tree.mapping[id].message);
+        }
+        messages.reverse();
+        via = `conversation/… (conversations/…/messages failed: ${message(pagedError)})`;
+      } catch (error) {
+        throw new Error(`Could not read the conversation: ${message(error)} (and ${message(pagedError)})`);
+      }
+    }
+
+    const links = new Map(); // `${messageId} ${path}` -> {messageId, path, title}
+    for (const m of messages) {
+      // Replies shown to the user: not tool calls (their recipient is the tool) or hidden messages.
+      if (m?.author?.role !== 'assistant' || (m.recipient && m.recipient !== 'all')) continue;
+      if (m.metadata?.is_visually_hidden_from_conversation) continue;
+      if (onlyMessages && !onlyMessages.includes(m.id)) continue;
+      const texts = [...(m.content?.parts || []), m.content?.text].filter(text => typeof text === 'string');
+      for (const text of texts) {
+        for (const [, title1, path1, title2, path2, bare] of text.matchAll(LINK)) {
+          let path = (path1 ?? path2 ?? bare.replace(/[.,;:!?]+$/, '')).trim();
+          try { path = decodeURIComponent(path); } catch { /* keep it as written */ }
+          const key = `${m.id} ${path}`;
+          if (path && !links.has(key)) links.set(key, {messageId: m.id, path, title: (title1 ?? title2 ?? '').trim() || null});
+        }
+      }
+    }
+
+    const files = [];
+    for (const link of links.values()) {
+      try {
+        const got = await get(`/backend-api/conversation/${cid}/interpreter/download?download_intent=true` +
+          `&message_id=${encodeURIComponent(link.messageId)}&sandbox_path=${encodeURIComponent(link.path)}`);
+        if (!got?.download_url) throw new Error(got?.status && got.status !== 'success' ? `ChatGPT said "${got.status}"` : 'no download link');
+        files.push({...link, url: new URL(got.download_url, location.origin).href, name: got.file_name || null,
+          type: got.mime_type || null, fileId: got.metadata?.file_id || null});
+      } catch (error) {
+        files.push({...link, error: message(error)});
+      }
+    }
+    return {files, messages: messages.length, via};
+  } catch (error) {
+    return {error: message(error)};
+  }
+}
+
+// Where each file goes in the capture folder: files/ plus its path under /mnt/data, so
+// files that refer to each other (index.html and style.css) still work. Other paths keep
+// only their name. When replies link different versions of the same path, the newest keeps
+// the name and the older ones get " (version 1)", " (version 2)"… before the extension,
+// oldest first; links to the same file get the same name. Takes pageChatFiles' files,
+// oldest reply first, and returns copies with saveAs set (not for errors).
+export function fileNames(files) {
+  const out = files.map(f => ({...f}));
+  const groups = new Map(); // lower case name (Windows ignores case) -> versions, oldest first
+  out.forEach((f, i) => {
+    if (f.error || !f.url) return;
+    const name = relativeName(f.path, f.name);
+    const versions = groups.get(name.toLowerCase()) || [];
+    groups.set(name.toLowerCase(), versions);
+    const key = f.fileId || `${f.messageId} ${f.path}`;
+    let version = versions.find(v => v.key === key);
+    if (!version) versions.push(version = {name, key, entries: []});
+    version.entries.push(i);
+  });
+  for (const versions of groups.values()) {
+    versions.forEach((version, n) => {
+      const name = n === versions.length - 1 ? version.name : withSuffix(version.name, ` (version ${n + 1})`);
+      for (const i of version.entries) out[i].saveAs = name;
+    });
+  }
+  return out;
+}
+
+function relativeName(path, fallback) {
+  const inData = /^\/mnt\/data\/(.+)$/.exec(path);
+  const parts = (inData ? inData[1] : path.split('/').pop()).split('/').filter(p => p && p !== '.' && p !== '..');
+  if (!parts.length) parts.push(fallback || 'file');
+  return 'files/' + parts.map(safeName).join('/');
+}
+
+function withSuffix(path, suffix) {
+  return path.replace(/(\.[^./]*)?$/, extension => suffix + extension);
+}
+
+// A file or folder name the browser accepts in a download path (see Chromium's
+// IsSafePortablePathComponent): no characters Windows forbids, no ~ or invisible format
+// characters, no dots or spaces at either end, no reserved device names or shortcut types.
+function safeName(name) {
+  let safe = name.replace(/[\p{Cc}\p{Cf}"~*:<>?\\|\uFDD0-\uFDEF\uFFFE\uFFFF]/gu, '_')
+    .replace(/^[\s.]+|[\s.]+$/gu, ends => '_'.repeat(ends.length));
+  if (/^(con|prn|aux|nul|com\d|lpt\d|clock\$)(\.|$)/i.test(safe)) safe = '_' + safe;
+  if (/\.(lnk|local|scf|url|\{.*)$/i.test(safe)) safe += '_';
+  if (safe.length > 100) {
+    const extension = /\.[^.]{1,12}$/.exec(safe)?.[0] || '';
+    safe = safe.slice(0, 100 - extension.length) + extension;
+  }
+  return safe || '_';
+}

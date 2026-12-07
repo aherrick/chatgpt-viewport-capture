@@ -15,6 +15,9 @@ export function pageCommand(command, value) {
     '[data-user-message-bubble], [class*="group/user-message"]';
   const ASSISTANT_PART = '[data-message-author-role="assistant"], [data-conversation-role="assistant"], ' +
     '[data-response-body], [data-dil-response], [data-markdown-text-style="assistant-message"]';
+  // Attributes holding message IDs (data-response-body can hold several, space-separated).
+  const MESSAGE_IDS = ['data-message-id', 'data-response-body', 'data-chatgpt-selection-message-id', 'data-dil-message-id'];
+  const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
   const POSITIONED = /^(fixed|sticky|absolute)$/;
   const UI_ID = '__chatgpt-viewport-capture-ui'; // the extension's own progress card
   const COLUMN_PAD = 24;     // CSS px kept on each side of the conversation column
@@ -107,6 +110,18 @@ export function pageCommand(command, value) {
       out.push({src, role: owner ? (owner.matches(USER_PART) ? 'user' : 'assistant') : null});
     }
     return out;
+  }
+
+  // IDs of the messages in view, to tell which frames show the reply that links a file.
+  function messagesInView(s) {
+    const b = band(s);
+    const ids = new Set();
+    for (const el of s.el.querySelectorAll(MESSAGE_IDS.map(name => `[${name}]`).join(', '))) {
+      const r = el.getBoundingClientRect();
+      if (!r.height || r.bottom <= b.y || r.top >= b.y + b.height) continue;
+      for (const name of MESSAGE_IDS) for (const id of el.getAttribute(name)?.match(UUID) || []) ids.add(id.toLowerCase());
+    }
+    return [...ids];
   }
 
   // While capturing, keep the progress card out of the cropped area: in the margin
@@ -325,7 +340,7 @@ export function pageCommand(command, value) {
       placeUi(s);
       const hidden = hideOverlays(s);
       return {...read(s), crop: band(s), hidden, pendingImages: pendingImages(s), unrendered: unrendered(s),
-        moved: moved(s), newImages: newImages(s)};
+        moved: moved(s), newImages: newImages(s), messages: messagesInView(s)};
     }
     if (command === 'read' && value === 'snapshot') s.snapshot = edges(s);
     return read(s);

@@ -1,4 +1,5 @@
 import { pageCommand, pageFetchImage } from './page.js';
+import { pageChatFiles, fileNames } from './files.js';
 
 const OVERLAP = 0.15;        // fraction of each frame repeated at the top of the next one
 const SETTLE_MS = 850;       // wait after scrolling; also keeps us under Chromium's 2 captures/sec
@@ -12,6 +13,7 @@ const CLIMB_PUSHBACKS = 8;   // times the page may be moved back down while scro
 const MOVE_RETRIES = 3;      // attempts to put the page back where a frame should be taken
 const STALE_RETRIES = 8;     // retries when a frame comes back identical to the previous one
 const MAX_FRAMES = 500;
+const FILES_WAIT_MS = 120000; // how long to wait, at most, for the chat's own files to download
 const DEFAULT_TITLE = 'Capture conversation (click again to stop)';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let job = null;
@@ -37,20 +39,22 @@ chrome.tabs.onUpdated.addListener((id, change) => {
 chrome.tabs.onRemoved.addListener(id => { if (job?.tabId === id) stop(job, 'Tab closed'); });
 
 // Free each file's memory once its download ends. Registered at top level so it
-// still runs if the service worker was restarted after the download began.
+// still runs if the service worker was restarted after the download began. The chat's
+// own files are downloaded from ChatGPT, not from memory, but failures are reported too.
 const downloads = new Map(); // downloadId -> {tabId, name}, for reporting failures
 chrome.downloads.onChanged.addListener(async delta => {
   const state = delta.state?.current;
   if (state !== 'complete' && state !== 'interrupted') return;
   const [item] = await chrome.downloads.search({id: delta.id});
-  if (!item?.url?.startsWith('blob:' + chrome.runtime.getURL(''))) return;
+  const inMemory = item?.url?.startsWith('blob:' + chrome.runtime.getURL(''));
   const saved = downloads.get(delta.id);
+  if (!inMemory && !saved) return;
   downloads.delete(delta.id);
   if (state === 'interrupted' && saved) {
     await status(saved.tabId, '!', `Could not save ${saved.name}: ${item.error || 'interrupted'}`);
     if (job?.tabId === saved.tabId) note(job, `Could not save ${saved.name}: ${item.error || 'interrupted'}`);
   }
-  await tidyOffscreen({type: 'release', url: item.url});
+  if (inMemory) await tidyOffscreen({type: 'release', url: item.url});
 });
 
 // Buttons on the in-page progress card.
@@ -61,14 +65,14 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (message.action === 'show' && lastFile.has(sender.tab.id)) chrome.downloads.show(lastFile.get(sender.tab.id));
 });
 
-// Save one file (a Blob URL from the offscreen page) into this capture's folder.
-// Returns its download ID.
+// Save one file (a Blob URL from the offscreen page, or a download link from ChatGPT)
+// into this capture's folder. Returns its download ID.
 async function save(j, name, url) {
   let id;
   try {
     id = await chrome.downloads.download({url, filename: j.folder + name, saveAs: false, conflictAction: 'uniquify'});
   } catch (error) {
-    await tidyOffscreen({type: 'release', url});
+    if (url.startsWith('blob:')) await tidyOffscreen({type: 'release', url});
     throw new Error(`Could not save ${name}: ${error.message}`);
   }
   downloads.set(id, {tabId: j.tabId, name});
@@ -89,6 +93,9 @@ async function folderOf(downloadId) {
 
 function stop(j, reason) {
   j.stopped ||= reason;
+  // Saving the chat's own files, the last step, needs neither the screen nor the tab in
+  // front, so switching tabs doesn't end it; the other reasons do.
+  if (reason !== 'Switched tabs') j.cancelled = true;
 }
 
 // Capture log: saved as capture-log.txt and echoed to the service
@@ -135,6 +142,7 @@ async function run(j) {
   const frames = [];
   const images = [];      // full-size conversation images saved next to their frame
   const imageErrors = []; // images that could not be saved, and why
+  const shown = new Map(); // message ID -> [first, last] frame that shows it
   let info = null;
   let complete = false; // reached the bottom
   let reason = null;    // why the result is partial; null means complete
@@ -256,6 +264,11 @@ async function run(j) {
           ...(s.unrendered ? {blankPx: s.unrendered} : {}),
           ...(stale ? {sameAsPrevious: true} : {}),
         });
+        for (const id of s.messages || []) {
+          const span = shown.get(id);
+          if (span) span[1] = file;
+          else shown.set(id, [file, file]);
+        }
         // No overlap measured after the first frame: nothing from the previous frame is
         // still in the page, so it jumped rather than scrolled.
         const unmeasured = frames.length > 1 && overlap === null;
@@ -320,12 +333,15 @@ async function run(j) {
     console.error('Capture failed', error);
   } finally {
     if (!complete) reason ||= j.stopped || 'Stopped';
-    note(j, `Finished in ${seconds(Date.now() - j.t0)}: ${reason ? `partial (${reason})` : 'complete'}; ` +
-      `${frames.length} frame(s), ${images.length} image(s), ${imageErrors.length} image error(s)`);
     try { await page(j, 'restore'); } catch { /* Tab closed or navigated away. */ }
+    const {files, fileErrors, stopped} = frames.length ? await saveChatFiles(j, shown, complete) : {files: [], fileErrors: []};
+    if (stopped) reason ||= 'Stopped before all the files the chat created were saved';
+    note(j, `Finished in ${seconds(Date.now() - j.t0)}: ${reason ? `partial (${reason})` : 'complete'}; ` +
+      `${frames.length} frame(s), ${images.length} image(s), ${imageErrors.length} image error(s), ` +
+      `${files.length} file(s) the chat created, ${fileErrors.length} file error(s)`);
     job = null;
     try {
-      await finish(j, frames, images, imageErrors, info, reason);
+      await finish(j, {frames, images, imageErrors, files, fileErrors, info, reason});
     } catch (error) {
       console.error('Saving failed', error);
       await status(j.tabId, '!', `Error saving files: ${error.message}`);
@@ -442,10 +458,104 @@ async function waitWhileHidden(j) {
   }
 }
 
+// After the frames: save the files the chat created and linked in its replies (sandbox
+// links such as index.html) under files/, downloaded from ChatGPT by the browser. A
+// partial capture gets only the files linked from the replies it captured. Never throws.
+// Returns {files, fileErrors, stopped}: an entry per saved file, the links that could not
+// be saved and why, and whether the capture was stopped before every file was saved.
+async function saveChatFiles(j, shown, complete) {
+  const files = [], fileErrors = [];
+  let stopped = false;
+  const conversation = /^\/(?:.*\/)?c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+    .exec(new URL(j.url).pathname)?.[1]?.toLowerCase();
+  const skip = j.cancelled ? j.stopped : !conversation ? 'no conversation ID in the URL' : !complete && !shown.size ? 'no replies captured' : null;
+  if (skip) {
+    note(j, `Not looking for files the chat created: ${skip}`);
+    return {files, fileErrors, stopped};
+  }
+  try {
+    await ui(j, 'Looking for files the chat created…', {progress: 1, actions: ['stop']});
+    const found = await inject(j, pageChatFiles, [conversation, complete ? null : [...shown.keys()]]);
+    note(j, `Read ${found.messages} message(s) via ${found.via}: ${found.files.length} link(s) to files the chat created` +
+      (complete ? '' : ' in the replies captured'));
+    const urls = new Map(); // file -> download link
+    for (const f of fileNames(found.files)) {
+      const link = {messageId: f.messageId, ...(f.title ? {linkText: f.title} : {}),
+        ...(shown.has(f.messageId) ? {frames: shown.get(f.messageId)} : {})};
+      if (f.error) {
+        fileErrors.push({path: f.path, ...link, error: f.error});
+        note(j, `${f.path}, linked in reply ${f.messageId}, could not be saved: ${f.error}`);
+        continue;
+      }
+      // Another reply linking the same file: list it with the first.
+      const same = files.find(entry => entry.file === f.saveAs);
+      if (same) same.linkedFrom.push(link);
+      else files.push({file: f.saveAs, path: f.path, ...(f.type ? {type: f.type} : {}), linkedFrom: [link]});
+      urls.set(f.saveAs, f.url);
+    }
+
+    const started = []; // [download ID, entry]
+    for (const [n, entry] of [...files].entries()) {
+      if (j.cancelled) {
+        stopped = true;
+        files.splice(files.indexOf(entry), 1);
+        for (const link of entry.linkedFrom) fileErrors.push({path: entry.path, ...link, error: `Not saved: ${j.stopped}`});
+        continue;
+      }
+      await ui(j, `Saving the files the chat created… ${n + 1} of ${urls.size}`, {progress: 1, actions: ['stop']});
+      try {
+        started.push([await save(j, entry.file, urls.get(entry.file)), entry]);
+      } catch (error) {
+        files.splice(files.indexOf(entry), 1);
+        for (const link of entry.linkedFrom) fileErrors.push({path: entry.path, ...link, error: error.message});
+        note(j, error.message);
+      }
+    }
+
+    // Wait for the downloads to end, to record each file's size, or why it wasn't saved.
+    // A download the browser considers dangerous waits until you keep or discard it.
+    const askingUser = item => item?.danger && !/^(safe|accepted|allowlistedByPolicy|deepScannedSafe|async)/.test(item.danger);
+    const until = Date.now() + FILES_WAIT_MS;
+    let shownAt = 0;
+    for (const [id, entry] of started) {
+      let item;
+      for (;;) {
+        [item] = await chrome.downloads.search({id});
+        if (item?.state !== 'in_progress' || askingUser(item) || j.cancelled || Date.now() > until) break;
+        if (Date.now() - shownAt > 5000) {
+          shownAt = Date.now();
+          await ui(j, 'Saving the files the chat created… waiting for the downloads to finish', {progress: 1, actions: ['stop']});
+        }
+        await sleep(250);
+      }
+      if (item?.state === 'complete') {
+        entry.bytes = item.fileSize >= 0 ? item.fileSize : item.bytesReceived;
+        const name = item.filename.split(/[\\/]/).pop(); // 'uniquify' may have renamed it
+        if (name && !entry.file.endsWith('/' + name)) entry.file = entry.file.replace(/[^/]*$/, name);
+        note(j, `${entry.file}: ${entry.path}, ${entry.type || 'unknown type'}, ${entry.bytes} bytes, linked in reply ` +
+          entry.linkedFrom.map(link => link.messageId + (link.frames ? ` (${link.frames.join('–')})` : '')).join(', '));
+      } else if (item?.state === 'interrupted' || !item) {
+        files.splice(files.indexOf(entry), 1);
+        const error = `Download failed: ${item?.error || 'it disappeared from the download list'}`;
+        for (const link of entry.linkedFrom) fileErrors.push({path: entry.path, ...link, error});
+        note(j, `${entry.file}: ${error}`);
+      } else {
+        entry.status = askingUser(item) ? `The browser asks you to keep this file (${item.danger}); see its download list` :
+          'Still downloading when the capture finished';
+        note(j, `${entry.file}: ${entry.status}`);
+      }
+    }
+  } catch (error) {
+    fileErrors.push({error: `Could not look for files the chat created: ${error.message}`});
+    note(j, `Could not look for files the chat created: ${error.message}`);
+  }
+  return {files, fileErrors, stopped};
+}
+
 // The frames and images are already saved; add manifest.json, capture-log.txt and,
 // if the capture is partial, PARTIAL.txt saying why. Then copy the folder's full path
 // to the clipboard.
-async function finish(j, frames, images, imageErrors, info, reason) {
+async function finish(j, {frames, images, imageErrors, files, fileErrors, info, reason}) {
   if (!frames.length) {
     await tidyOffscreen({type: 'idle'});
     const text = `${reason || 'Stopped'}: nothing captured`;
@@ -464,12 +574,18 @@ async function finish(j, frames, images, imageErrors, info, reason) {
       'overlap in CSS px (multiply by devicePixelRatio for image pixels). blankPx marks a frame where part ' +
       'of the conversation had not rendered yet; sameAsPrevious marks a frame whose pixels never changed ' +
       'after scrolling (the window was not being redrawn). Images shown in the conversation are saved at full size ' +
-      'right after the frame where they first appear (0003_image1.jpg follows 0003.png).',
+      'right after the frame where they first appear (0003_image1.jpg follows 0003.png). Files the chat created ' +
+      'and linked in its replies (sandbox:/mnt/data/... links, such as an index.html it built) are saved under ' +
+      'files/ with their names and folders; each entry in files lists the replies that link it (linkedFrom) and ' +
+      'the first and last frame showing each reply. When replies link different versions of the same file, the ' +
+      'newest keeps the name and older ones are saved as "name (version N).ext".',
     devicePixelRatio: info?.dpr,
     viewport: {width: info?.viewportWidth, height: info?.viewportHeight},
     frames,
     images,
     ...(imageErrors.length ? {imageErrors} : {}),
+    files,
+    ...(fileErrors.length ? {fileErrors} : {}),
   };
   const text = async (name, value, mime) => save(j, name, (await offscreen({type: 'text', text: value, mime})).url);
   if (reason) await text('PARTIAL.txt', `This capture is partial: ${reason}\r\nSee manifest.json and capture-log.txt.\r\n`, 'text/plain');
@@ -483,13 +599,20 @@ async function finish(j, frames, images, imageErrors, info, reason) {
     copied = false;
     console.warn('Could not copy the folder path', error);
   }
-  const saved = `${frames.length} frame${frames.length === 1 ? '' : 's'}` +
-    (images.length ? ` + ${images.length} image${images.length === 1 ? '' : 's'}` : '') +
-    (imageErrors.length ? ` (${imageErrors.length} image${imageErrors.length === 1 ? '' : 's'} could not be saved)` : '');
+  const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  const filesFailed = fileErrors.filter(e => e.path).length;
+  const failed = [imageErrors.length && count(imageErrors.length, 'image'), filesFailed && count(filesFailed, 'file')]
+    .filter(Boolean);
+  const lookupFailed = fileErrors.some(e => !e.path);
+  const problems = [failed.length && `${failed.join(' and ')} could not be saved`,
+    lookupFailed && 'could not look for the files the chat created'].filter(Boolean);
+  const saved = count(frames.length, 'frame') + (images.length ? ` + ${count(images.length, 'image')}` : '') +
+    (files.length ? ` + ${count(files.length, 'file')} the chat created` : '') +
+    (problems.length ? ` (${problems.join('; ')})` : '');
   await status(j.tabId, reason ? 'PART' : 'OK', `${reason ? `Partial (${reason})` : 'Complete'}: ${saved} saved to Downloads/${j.folder}`);
   await ui(j, (reason ? `Partial: ${reason}. Saved ${saved}.` : `Done. Saved ${saved}.`) +
     (copied ? ' Folder path copied to the clipboard.' : ' Could not copy the folder path.'),
-    {progress: 1, tone: reason || imageErrors.length ? 'warn' : 'ok', actions: ['show', 'close'], final: true});
+    {progress: 1, tone: reason || failed.length || lookupFailed ? 'warn' : 'ok', actions: ['show', 'close'], final: true});
 }
 
 // Offscreen document: created per capture, closed once no job or download needs it.
