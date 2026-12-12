@@ -99,8 +99,46 @@ export async function pageChatFiles(conversationId, onlyMessages) {
   }
 }
 
-// Where each file goes in the capture folder: files/ plus its path under /mnt/data, so
-// files that refer to each other (index.html and style.css) still work. Other paths keep
+// Runs in the tab's isolated world (self-contained, like pageChatFiles). Reads a file
+// the chat created from its download link (from pageChatFiles; on chatgpt.com, so the
+// tab can read it) and hands it over in pieces, since what a script returns has to fit
+// in one extension message. index 0 downloads the file and keeps it in the tab until
+// its last piece is read; index -1 drops it. Returns {size, type, dataUrl, last} or {error}.
+export async function pageFileChunk(url, index, chunkBytes, timeoutMs) {
+  const KEY = '__chatgptViewportCaptureFile';
+  try {
+    if (index < 0) {
+      delete globalThis[KEY];
+      return {dropped: true};
+    }
+    let held = globalThis[KEY];
+    if (index === 0 || held?.url !== url) {
+      delete globalThis[KEY];
+      // The link is signed: it needs no cookies. Sending none also keeps a redirect to
+      // another host (a storage server) readable.
+      const response = await fetch(url, {credentials: 'omit', signal: AbortSignal.timeout(timeoutMs)});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      held = globalThis[KEY] = {url, blob: await response.blob()};
+    }
+    const {blob} = held;
+    const start = index * chunkBytes, end = Math.min(blob.size, start + chunkBytes);
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob.slice(start, end, 'application/octet-stream'));
+    });
+    const last = end >= blob.size;
+    if (last) delete globalThis[KEY];
+    return {size: blob.size, type: blob.type || null, dataUrl, last};
+  } catch (error) {
+    delete globalThis[KEY];
+    return {error: String(error?.message || error)};
+  }
+}
+
+// Where each file goes in the ZIP: files/ plus its path under /mnt/data, so files
+// that refer to each other (index.html and style.css) still work. Other paths keep
 // only their name. When replies link different versions of the same path, the newest keeps
 // the name and the older ones get " (version 1)", " (version 2)"… before the extension,
 // oldest first; links to the same file get the same name. Takes pageChatFiles' files,
@@ -138,7 +176,7 @@ function withSuffix(path, suffix) {
   return path.replace(/(\.[^./]*)?$/, extension => suffix + extension);
 }
 
-// A file or folder name the browser accepts in a download path (see Chromium's
+// A file or folder name that unzips safely on Windows (the rules of Chromium's
 // IsSafePortablePathComponent): no characters Windows forbids, no ~ or invisible format
 // characters, no dots or spaces at either end, no reserved device names or shortcut types.
 function safeName(name) {
