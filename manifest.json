@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Viewport Capture",
-  "version": "0.7.1",
+  "version": "1.0.0",
   "description": "Capture a ChatGPT conversation as numbered, cropped screenshots plus its images and files, in one ZIP in Downloads.",
   "minimum_chrome_version": "120",
   "permissions": ["activeTab", "scripting", "downloads", "offscreen", "clipboardWrite"],

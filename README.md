@@ -69,7 +69,7 @@ One ZIP, `Downloads/ChatGPT-Capture/<title>_<date>_<time>.zip`, or `…_PARTIAL.
 - `files.js`: runs in the ChatGPT tab. It finds the files the chat created, gets their download links through ChatGPT's API and downloads them. It also picks each file's name in the ZIP.
 - `offscreen.html` / `offscreen.js`: a hidden extension page that crops each screenshot, holds everything for the ZIP and builds it, holds the ZIP until its download finishes, and copies its path to the clipboard. A service worker can do none of this: it can't create the download URLs that larger files need, and it has no clipboard.
 - `zip.js`: a minimal ZIP writer.
-- `.github/workflows/release.yml`: on every push to `main`, packages the extension and publishes a GitHub release.
+- `.github/workflows/release.yml`: when a push to `main` brings a new version in `manifest.json`, packages the extension and publishes a GitHub release tagged with it, such as `v1.0.0`. A push that leaves the version unchanged publishes nothing.
 
 ## Testing
 
