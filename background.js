@@ -492,7 +492,8 @@ async function addChatFiles(j, shown, complete, screenshot) {
     const urls = new Map(); // file -> download link
     for (const f of fileNames(found.files)) {
       const link = {messageId: f.messageId, ...(f.title ? {linkText: f.title} : {}),
-        ...(shown.has(f.messageId) ? {screenshots: shown.get(f.messageId).map(screenshot)} : {})};
+        // First and last screenshot showing the reply; just one when a single screenshot shows it.
+        ...(shown.has(f.messageId) ? {screenshots: [...new Set(shown.get(f.messageId).map(screenshot))]} : {})};
       if (f.error) {
         fileErrors.push({path: f.path, ...link, error: f.error});
         note(j, `${f.path}, linked in reply ${f.messageId}, could not be saved: ${f.error}`);
@@ -587,7 +588,8 @@ async function finish(j, {frames, images, imageErrors, files, fileErrors, info, 
       'of the conversation had not rendered yet; sameAsPrevious marks one whose pixels never changed after scrolling ' +
       '(the window was not being redrawn). Files the chat created and linked in its replies (sandbox:/mnt/data/... ' +
       'links, such as an index.html it built) are under files/ with their names and folders; each entry in files lists ' +
-      'the replies that link it (linkedFrom) and the first and last screenshot showing each reply. When replies link ' +
+      'the replies that link it (linkedFrom) and the first and last screenshot showing each reply (just one when a ' +
+      'single screenshot shows it). When replies link ' +
       'different versions of the same file, the newest keeps the name and older ones are saved as "name (version N).ext".',
     devicePixelRatio: info?.dpr,
     viewport: {width: info?.viewportWidth, height: info?.viewportHeight},

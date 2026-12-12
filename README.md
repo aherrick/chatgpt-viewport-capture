@@ -34,7 +34,7 @@ One ZIP, `Downloads/ChatGPT-Capture/<title>_<date>_<time>.zip`, or `…_PARTIAL.
   - `status`: `complete`, or `partial` with a `reason`
   - each screenshot's scroll offset, size and `overlapWithPrevious`, the overlap actually measured
   - each image, with the screenshot it follows (`after`) and whether it came from you or ChatGPT
-  - each file the chat created, with its original path, type and size, and the replies that link it: the link text and the first and last screenshot showing each reply. `fileErrors` lists any that could not be saved, and why.
+  - each file the chat created, with its original path, type and size, and the replies that link it: the link text and the first and last screenshot showing each reply (just one when a single screenshot shows it). `fileErrors` lists any that could not be saved, and why.
 - `capture-log.txt`: a timestamped log of the run. Screenshots and images appear as `#1`, `#2`, …, the numbers in their file names. The same lines appear live in the extension's service worker console.
 - `PARTIAL.txt`, only if the capture is partial, saying why. A capture is partial if it didn't reach the bottom: you stopped it, switched tabs, navigated, hit an error or hit the limit of 500 screenshots or 1 GiB. It is also partial if a screenshot may have a gap, or if the first screenshot isn't the top of the conversation. If nothing was captured, nothing is saved.
 
@@ -54,7 +54,7 @@ One ZIP, `Downloads/ChatGPT-Capture/<title>_<date>_<time>.zip`, or `…_PARTIAL.
 - **Numbering.** Each screenshot and each image gets the next number as it is captured, so an image follows the screenshot it first appears in. The file names are given at the end, once the count, and so the number of digits, is known.
 - **Files the chat created.** ChatGPT's code tool writes files to `/mnt/data` in its sandbox, and a reply links each one as `sandbox:/mnt/data/<name>`. On the page these links and file cards carry no address. So after the last screenshot the extension asks ChatGPT's own API, as the page's Download button does:
   - It reads the conversation's messages (`/backend-api/conversations/<id>/messages`, or the older `/backend-api/conversation/<id>`) and collects the sandbox links in the replies.
-  - For each link it asks `/backend-api/conversation/<id>/interpreter/download` for a signed download link on chatgpt.com. It downloads the file from that link inside the ChatGPT tab and passes it on in 8 MB pieces to go into the ZIP.
+  - For each link it asks `/backend-api/conversation/<id>/interpreter/download` for a signed download link on chatgpt.com. It downloads the file from that link inside the ChatGPT tab, with the page's cookies as the page's Download button does. If ChatGPT refuses, it tries once more with your session's access token. Then it passes the file on in 8 MB pieces to go into the ZIP. If a file can't be downloaded, `fileErrors` gives the status and ChatGPT's reason.
   - ChatGPT's API needs your session's access token. The extension reads it inside the page from `chatgpt.com/api/auth/session`, the page's own session endpoint, and sends it only to chatgpt.com. It is never stored or saved.
   - To tie each file to its screenshots, it notes which replies each screenshot shows, from the message IDs on the page.
 - **One ZIP.** A hidden extension page holds the screenshots, images and files until the end, then builds the ZIP. Entries are stored without compression (PNG and JPEG are already compressed) and their names are marked as UTF-8, so a file named `résumé.txt` unzips as written. A capture stops at 500 screenshots or 1 GiB, well under the ZIP format's 4 GiB limit.
@@ -101,7 +101,9 @@ Version 0.7.0 saves one ZIP again, with screenshots and images numbered in one s
 - **Switching tabs after screenshot 7** gave a partial ZIP that still had the files linked from the reply it captured.
 - **The ZIP itself:** Python's `zipfile` and .NET's `ZipFile` read it, names included.
 
-**Not tested yet:** version 0.7.0 on the real ChatGPT page, Chrome, display scaling, zoom, light mode, very image-heavy chats, and on the real page, recovering after ChatGPT pulls the page back down.
+On the real ChatGPT page, version 0.7.0 captured an 11,607 px chat completely: 11 screenshots numbered `01` to `11`. But downloading the `index.html` the chat had created failed with HTTP 403. Version 0.7.0 downloaded the files the chat created without cookies, and the same request had worked in a test window on Dec 7. Version 0.7.1 sends the page's cookies, retries once with the session token, and records why a file was refused. The mock now refuses one file until the token is sent, and another however it is asked. The first was saved on the retry, and the second was listed with ChatGPT's reason. On the real page, 0.7.1 then saved that chat's `index.html` in the ZIP, with no file errors. In a second chat, it saved a photo uploaded to the chat at full size as `02-image.jpg`, right after `01-screenshot.png`, which shows it, and a 428,926-byte `index.html`. That file's entry listed `03-screenshot.png` twice, because the reply fit in one screenshot; it is now listed once.
+
+**Not tested yet:** Chrome, display scaling, zoom, light mode, very image-heavy chats, and on the real page, recovering after ChatGPT pulls the page back down.
 
 ## Limitations
 

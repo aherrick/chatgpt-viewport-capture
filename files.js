@@ -114,10 +114,26 @@ export async function pageFileChunk(url, index, chunkBytes, timeoutMs) {
     let held = globalThis[KEY];
     if (index === 0 || held?.url !== url) {
       delete globalThis[KEY];
-      // The link is signed: it needs no cookies. Sending none also keeps a redirect to
-      // another host (a storage server) readable.
-      const response = await fetch(url, {credentials: 'omit', signal: AbortSignal.timeout(timeoutMs)});
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      // With the page's cookies, as its own Download button sends them: without them,
+      // Cloudflare in front of chatgpt.com may refuse the request. If ChatGPT still
+      // refuses, try once more with the session's access token (sent only to chatgpt.com).
+      const get = headers => fetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
+      let response = await get({});
+      let retried = false;
+      if ((response.status === 401 || response.status === 403) && new URL(url, location.href).origin === location.origin) {
+        const session = await fetch('/api/auth/session', {signal: AbortSignal.timeout(timeoutMs)});
+        const token = session.ok ? (await session.json().catch(() => null))?.accessToken : null;
+        if (token) {
+          response = await get({Authorization: `Bearer ${token}`});
+          retried = true;
+        }
+      }
+      if (!response.ok) {
+        // Why, for the log: Cloudflare's check, or the start of ChatGPT's answer.
+        const why = response.headers.get('cf-mitigated') ? 'refused by Cloudflare' :
+          (await response.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 160);
+        throw new Error(`HTTP ${response.status}${why ? ` (${why})` : ''}${retried ? ', also with the session token' : ''}`);
+      }
       held = globalThis[KEY] = {url, blob: await response.blob()};
     }
     const {blob} = held;
