@@ -1,16 +1,27 @@
-// Files the chat created, such as an index.html it built. ChatGPT's code tool writes them
-// to /mnt/data in its sandbox, and a reply links each one as sandbox:/mnt/data/<name>.
-// The page shows these as links and file cards that carry no address, so they are found
-// through ChatGPT's own API instead, the way the page's Download button gets them.
+// What ChatGPT's own API says about the chat, which the page doesn't show reliably:
+// - Its outline, read before the capture: every message, to know when the start has loaded
+//   and that each one made it into a screenshot, and the full-size pictures in its replies.
+// - Files the chat created, such as an index.html it built. ChatGPT's code tool writes them
+//   to /mnt/data in its sandbox, and a reply links each one as sandbox:/mnt/data/<name>.
+//   The page shows these as links and file cards that carry no address, so they are found
+//   through the API instead, the way the page's Download button gets them.
 
 // Runs in the tab's isolated world, serialized by chrome.scripting.executeScript: keep it
-// self-contained. Reads the branch of the conversation that is shown, finds every sandbox
-// link in the replies, and asks ChatGPT for a download link to each file. ChatGPT's API
-// needs the session's access token: it is read from the page's own session endpoint and
-// sent only to chatgpt.com. onlyMessages: IDs of the replies to include (a partial
-// capture), or null for all. Returns {files, messages, via} or {error}; each file is
-// {messageId, path, title, url, name, type, fileId} or {messageId, path, title, error}.
-export async function pageChatFiles(conversationId, onlyMessages) {
+// self-contained. Reads the branch of the conversation that is shown through ChatGPT's API.
+// ChatGPT's API needs the session's access token: it is read from the page's own session
+// endpoint and sent only to chatgpt.com. Returns {error} if anything fails.
+// - With outline: true, before the capture: what the whole chat holds. Returns {outline:
+//   {ids, yours, start, last, end, pictures}, messages, via}: the IDs of all its messages in
+//   order, of those you sent, of the message the chat starts with (if that's a reply, of all
+//   the replies in the first turn), of its last message and of the last turn's replies; and
+//   the pictures in its replies' visual blocks, each {message, src, full, title}: the reply's
+//   ID, the address of the copy the page shows and that of the full-size original.
+// - Otherwise, after the capture: the files the chat created. Finds every sandbox link in
+//   the replies, and asks ChatGPT for a download link to each file. onlyMessages: IDs of
+//   the replies to include (a partial capture), or null for all. Returns {files, messages,
+//   via}; each file is {messageId, path, title, url, name, type, fileId} or {messageId,
+//   path, title, error}.
+export async function pageConversation(conversationId, {outline = false, onlyMessages = null} = {}) {
   const TURNS_PER_PAGE = 10;   // what the page itself asks for
   const MAX_PAGES = 1000;
   const TIMEOUT_MS = 30000;    // per request
@@ -64,6 +75,41 @@ export async function pageChatFiles(conversationId, onlyMessages) {
       }
     }
 
+    if (outline) {
+      // Messages shown in the chat: yours and ChatGPT's replies, not tool calls or hidden ones.
+      const isShown = m => ['user', 'assistant'].includes(m?.author?.role) && typeof m.id === 'string' &&
+        (!m.recipient || m.recipient === 'all') && !m.metadata?.is_visually_hidden_from_conversation &&
+        ['text', 'multimodal_text'].includes(m.content?.content_type);
+      // In turns, as on the page. Each message from you starts one, hidden ones too: those
+      // start the runs of a scheduled task.
+      const turns = [[]];
+      for (const m of messages) {
+        if (m?.author?.role === 'user' && turns.at(-1).length) turns.push([]);
+        if (isShown(m)) turns.at(-1).push(m);
+      }
+      const shown = turns.flat();
+      const ids = list => list.map(m => m.id.toLowerCase());
+      const isYours = m => m.author.role === 'user';
+      const hasContent = m => m.metadata?.model_dil_v2 || m.content.parts?.some(part => typeof part === 'string' ? part.trim() : part);
+      // Pictures in a reply's visual blocks (cards, forms, image rows): the page shows a copy
+      // at most 860 px tall, and some only once you click a tab or a list item. ChatGPT keeps
+      // them all with the reply, with the full-size originals.
+      const pictures = [];
+      for (const m of shown) {
+        for (const result of Object.values(m.metadata?.model_dil_v2?.appData?.opGenui?.componentResults || {})) {
+          for (const image of Array.isArray(result?.state?.images) ? result.state.images : []) {
+            const {thumbnail_url: src, content_url: full, title} = image || {};
+            if (typeof src !== 'string' || !/^https:\/\/images\.openai\.com\//.test(full)) continue;
+            pictures.push({message: m.id.toLowerCase(), src, full, title: typeof title === 'string' ? title : null});
+          }
+        }
+      }
+      const startsWithReply = turns.length > 1 && !isYours(turns[0][0]);
+      return {outline: {ids: ids(shown), yours: ids(shown.filter(isYours)), start: ids(startsWithReply ? turns[0] : turns[0].slice(0, 1)),
+        last: ids(shown.filter(hasContent).slice(-1)), end: ids(turns.at(-1).filter(m => !isYours(m) && hasContent(m))), pictures},
+        messages: messages.length, via};
+    }
+
     const links = new Map(); // `${messageId} ${path}` -> {messageId, path, title}
     for (const m of messages) {
       // Replies shown to the user: not tool calls (their recipient is the tool) or hidden messages.
@@ -99,8 +145,8 @@ export async function pageChatFiles(conversationId, onlyMessages) {
   }
 }
 
-// Runs in the tab's isolated world (self-contained, like pageChatFiles). Reads a file
-// the chat created from its download link (from pageChatFiles; on chatgpt.com, so the
+// Runs in the tab's isolated world (self-contained, like pageConversation). Reads a file
+// the chat created from its download link (from pageConversation; on chatgpt.com, so the
 // tab can read it) and hands it over in pieces, since what a script returns has to fit
 // in one extension message. index 0 downloads the file and keeps it in the tab until
 // its last piece is read; index -1 drops it. Returns {size, type, dataUrl, last} or {error}.
@@ -157,7 +203,7 @@ export async function pageFileChunk(url, index, chunkBytes, timeoutMs) {
 // that refer to each other (index.html and style.css) still work. Other paths keep
 // only their name. When replies link different versions of the same path, the newest keeps
 // the name and the older ones get " (version 1)", " (version 2)"… before the extension,
-// oldest first; links to the same file get the same name. Takes pageChatFiles' files,
+// oldest first; links to the same file get the same name. Takes pageConversation's files,
 // oldest reply first, and returns copies with saveAs set (not for errors).
 export function fileNames(files) {
   const out = files.map(f => ({...f}));

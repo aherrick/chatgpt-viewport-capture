@@ -6,6 +6,7 @@ import { crc32, makeZip } from './zip.js';
 
 const jobs = new Map(); // job ID -> {entries: key -> {data, crc, size}, pending: key -> file being received}
 const urls = new Set(); // ZIP Blob URLs whose downloads have not finished yet
+const IMAGE_TIMEOUT_MS = 60000; // how long to wait, at most, for one image to download
 let nextKey = 0;
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -106,9 +107,13 @@ async function crop({jobId, dataUrl, crop, viewportWidth}) {
 // A conversation image, kept as its original file. PNG and JPEG are kept byte for
 // byte; other formats (WebP, GIF, ...) become PNG so any LLM can read them. Formats
 // the browser can't decode here (e.g. SVG) are kept as they are.
-async function image({jobId, dataUrl}) {
+async function image({jobId, url}) {
   job(jobId);
-  let blob = await (await fetch(dataUrl)).blob();
+  // A data: URL, or an image's own URL on a host in host_permissions.
+  const response = await fetch(url, {signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS)});
+  if (!response.ok) throw new Error(`download failed (HTTP ${response.status})`);
+  let blob = await response.blob();
+  if (!blob.type.startsWith('image/')) throw new Error(`download failed (not an image: ${blob.type || 'unknown type'})`);
   const type = blob.type.split(';')[0].trim().toLowerCase(); // e.g. "image/svg+xml;charset=utf-8"
   let width = null, height = null;
   try {

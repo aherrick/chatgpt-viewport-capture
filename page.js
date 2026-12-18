@@ -15,13 +15,22 @@ export function pageCommand(command, value) {
     '[data-user-message-bubble], [class*="group/user-message"]';
   const ASSISTANT_PART = '[data-message-author-role="assistant"], [data-conversation-role="assistant"], ' +
     '[data-response-body], [data-dil-response], [data-markdown-text-style="assistant-message"]';
-  // Attributes holding message IDs (data-response-body can hold several, space-separated).
-  const MESSAGE_IDS = ['data-message-id', 'data-response-body', 'data-chatgpt-selection-message-id', 'data-dil-message-id'];
+  // Attributes holding message IDs (data-response-body and data-chatgpt-search-message-ids
+  // can hold several, space-separated). A turn's key is the ID of the message you sent.
+  const MESSAGE_IDS = ['data-message-id', 'data-response-body', 'data-chatgpt-selection-message-id', 'data-dil-message-id',
+    'data-chatgpt-search-message-ids', 'data-turn-key'];
+  // A reply drawn as visual blocks (cards, forms, rows of pictures). A runner in a hidden
+  // frame draws them, a while after the reply is put in the page; until then the reply is
+  // empty. If the runner fails or takes too long (about 12 s), ChatGPT shows the reply's
+  // plain-text version instead, as markdown, without its pictures.
+  const BLOCKS = '[data-dil-response]';
+  const PLAIN_TEXT = ':scope > [data-markdown-text-style]';
   const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
   const POSITIONED = /^(fixed|sticky|absolute)$/;
   const UI_ID = '__chatgpt-viewport-capture-ui'; // the extension's own progress card
   const COLUMN_PAD = 24;     // CSS px kept on each side of the conversation column
   const WATCHDOG_MS = 15000; // undo page changes if the extension stops sending commands
+  const BACK_MS = 60000;     // how long to try, at most, to scroll back to where the user was
   const root = document.scrollingElement || document.documentElement;
 
   // ChatGPT keeps the previously open chat in the page, hidden (zero size) and ahead
@@ -42,6 +51,19 @@ export function pageCommand(command, value) {
     }
     if (root.scrollHeight > root.clientHeight + 2) return root;
     return fallback || root;
+  }
+
+  // Measure the conversation column: the transcript element (current UI) or the union of
+  // the messages. Also note the sizes it goes with, to notice when they change.
+  function measure(s) {
+    let left = Infinity, right = -Infinity;
+    for (const m of s.transcript ? [s.transcript] : s.el.querySelectorAll(TURN)) {
+      const r = m.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) { left = Math.min(left, r.left); right = Math.max(right, r.right); }
+    }
+    if (!(right > left)) throw new Error('Could not measure the conversation column');
+    Object.assign(s, {left: left - COLUMN_PAD, right: right + COLUMN_PAD,
+      vw: innerWidth, vh: innerHeight, cw: s.el.clientWidth, ch: s.el.clientHeight});
   }
 
   // Area to keep, in CSS px relative to the viewport: the scroll panel's visible
@@ -93,23 +115,38 @@ export function pageCommand(command, value) {
     return count;
   }
 
-  // Conversation images (uploads, generated images) that came into view and have
-  // not been reported yet. Icons and favicons are skipped by size. Charts ChatGPT
-  // draws as inline SVG are skipped too: they're in the frames already, and most
-  // LLMs can't read SVG files.
-  function newImages(s) {
+  // Parts of a message that scroll on their own, such as a long code block, show only some
+  // of their lines: grow them to their full height, so the frames show all of them. Runs
+  // before every frame, for the turns ChatGPT has put in the page since. Returns how many it
+  // grew; ChatGPT then moves the turns below, a moment later.
+  function growScrollers(s) {
+    let count = 0;
+    for (const el of s.el.querySelectorAll(`:is(${TURN}) *`)) {
+      if (el.scrollHeight <= el.clientHeight + 2 || !el.clientHeight || s.grown.has(el) || el.matches('textarea, select')) continue;
+      if (!/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+      s.grown.set(el, ['max-height', 'height'].map(name => [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]));
+      el.style.setProperty('max-height', 'none', 'important');
+      if (el.scrollHeight > el.clientHeight + 2) el.style.setProperty('height', 'auto', 'important');
+      count++;
+    }
+    return count;
+  }
+
+  // Conversation images (uploads, generated images, photos in replies) in view. Icons and
+  // favicons are skipped by size. Charts ChatGPT draws as inline SVG are skipped too:
+  // they're in the frames already, and most LLMs can't read SVG files.
+  function imagesInView(s) {
     const b = band(s);
-    const out = [];
+    const out = new Map();
     for (const img of s.el.querySelectorAll('img')) {
       const src = img.currentSrc || img.src;
-      if (!src || s.images.has(src) || /^data:image\/svg/i.test(src) || !img.closest(CONTENT)) continue;
+      if (!src || out.has(src) || /^data:image\/svg/i.test(src) || !img.closest(CONTENT)) continue;
       const r = img.getBoundingClientRect();
       if (r.width < 48 || r.height < 48 || r.bottom <= b.y || r.top >= b.y + b.height) continue;
-      s.images.add(src);
       const owner = img.closest(`${USER_PART}, ${ASSISTANT_PART}`);
-      out.push({src, role: owner ? (owner.matches(USER_PART) ? 'user' : 'assistant') : null});
+      out.set(src, {src, role: owner ? (owner.matches(USER_PART) ? 'user' : 'assistant') : null});
     }
-    return out;
+    return [...out.values()];
   }
 
   // IDs of the messages in view, to tell which frames show the reply that links a file.
@@ -203,30 +240,55 @@ export function pageCommand(command, value) {
     return n;
   }
 
-  // Top and bottom edge of each rendered turn, in CSS px from the panel's top.
-  // ChatGPT renders only the turns near the screen, so key them by turn ID.
-  function edges(s) {
+  // ChatGPT can lay a reply out as an empty placeholder (its user message and
+  // action buttons, but a reply body with no content) and fill it in many seconds
+  // later, after the view has jumped there.
+  const unfilled = t => [...t.querySelectorAll('[data-response-body]')]
+    .filter(body => !body.textContent.trim() && !body.querySelector('img, svg, canvas, video, iframe'));
+
+  // Each rendered turn, as {top, bottom, undrawn, inView}: its edges in CSS px from the
+  // panel's top; the IDs of the replies in it that are still empty or whose visual blocks
+  // are shown as plain text, and of those on screen. ChatGPT renders only the turns near
+  // the screen, so key them by turn ID.
+  function turns(s) {
+    const b = band(s);
     const top = s.el === root ? 0 : s.el.getBoundingClientRect().top + s.el.clientTop;
+    const id = el => (el.getAttribute('data-dil-message-id') || el.getAttribute('data-response-body') || '').match(UUID)?.[0].toLowerCase();
     const map = new Map();
     for (const t of s.el.querySelectorAll(TURN)) {
       const r = t.getBoundingClientRect();
-      if (r.height) map.set(t.getAttribute('data-turn-key') || t.getAttribute('data-message-id') || t, [r.top - top, r.bottom - top]);
+      if (!r.height) continue;
+      const undrawn = [...t.querySelectorAll(BLOCKS)].filter(reply => !reply.children.length || reply.querySelector(PLAIN_TEXT))
+        .concat(unfilled(t).filter(body => !body.querySelector(BLOCKS)));
+      const inView = undrawn.filter(reply => { const q = reply.getBoundingClientRect(); return q.bottom >= b.y && q.top < b.y + b.height; });
+      map.set(t.getAttribute('data-turn-key') || t.getAttribute('data-message-id') || t,
+        {top: r.top - top, bottom: r.bottom - top, undrawn: undrawn.map(id), inView: inView.map(id)});
     }
     return map;
   }
 
-  // How far content moved up the screen since the snapshot taken after the last
-  // frame: the largest movement of any turn edge present both times. Normally that
-  // equals the scroll step; more means content shifted up (late-loading or resized
-  // turns) and the overlap with the last frame shrank. null when nothing to compare.
-  function moved(s) {
-    if (!s.snapshot) return null;
-    let max = null;
-    for (const [key, [a, b]] of edges(s)) {
-      const prev = s.snapshot.get(key);
-      if (prev) max = Math.max(max ?? -Infinity, prev[0] - a, prev[1] - b);
-    }
-    return max === null ? null : Math.round(max);
+  // What changed since the last frame: compares the turns then (the snapshot) and now.
+  // - moved: how far up the screen the content at the bottom of that frame has moved.
+  //   Normally that equals the scroll step; more means content shifted up (resized turns)
+  //   and the overlap with the last frame shrank. null when nothing to compare.
+  // - redrawn: a turn whose reply that frame shows empty or as plain text, and that ChatGPT
+  //   has drawn since, as {top, ids}: where the turn starts now, in CSS px from the top of
+  //   the view, and the reply's ID. Else null.
+  function sinceLastFrame(s, now) {
+    if (!s.snapshot) return {moved: null, redrawn: null};
+    const line = band(s).height;
+    const pairs = [...s.snapshot].filter(([key]) => now.has(key)).map(([key, was]) => ({was, is: now.get(key)}));
+    const drawn = pairs.find(({was, is}) => was.inView.some(id => !is.undrawn.includes(id)));
+    const both = pairs.flatMap(({was, is}) => [[was.top, is.top], [was.bottom, is.bottom]]) // edges: [then, now]
+      .filter(([then]) => !drawn || then <= drawn.was.top).sort((p, q) => p[0] - q[0]);
+    // The lowest edge that was in that frame and hasn't left the view at the top: everything
+    // after it is in this view or still to come. If there is none, one turn fills the view.
+    // It may have changed height on either side of the line, so go by whichever of the edges
+    // around the line moved further.
+    const kept = both.findLast(([then, at]) => then >= 0 && then <= line && at >= 0);
+    const around = kept ? [kept] : [both.findLast(([then]) => then <= line), both.find(([then]) => then > line)].filter(Boolean);
+    return {moved: around.length ? Math.round(Math.max(...around.map(([then, at]) => then - at))) : null,
+      redrawn: drawn ? {top: Math.round(drawn.is.top), ids: drawn.was.inView.filter(id => !drawn.is.undrawn.includes(id))} : null};
   }
 
   // Largest vertical strip (CSS px) of the visible conversation with no rendered
@@ -236,7 +298,8 @@ export function pageCommand(command, value) {
     const b = band(s);
     const rendered = [...s.el.querySelectorAll(TURN)].filter(t => t.getBoundingClientRect().height > 0);
     if (!rendered.length) return Math.round(b.height);
-    const turns = rendered.map(t => t.getBoundingClientRect());
+    const all = rendered.map(t => t.getBoundingClientRect());
+    const filled = rendered.filter(t => !unfilled(t).length).map(t => t.getBoundingClientRect());
     // Where turns belong. Current UI: the list element sized for every turn, rendered
     // or not (the outermost sized ancestor of a turn inside the transcript); space
     // below it is padding, e.g. when the transcript stretches in a short chat.
@@ -248,11 +311,11 @@ export function pageCommand(command, value) {
         if (r.height > 0) area = r;
       }
     }
-    area ||= {top: Math.min(...turns.map(r => r.top)), bottom: Math.max(...turns.map(r => r.bottom))};
+    area ||= {top: Math.min(...all.map(r => r.top)), bottom: Math.max(...all.map(r => r.bottom))};
     let y = Math.max(b.y, area.top);
     const end = Math.min(b.y + b.height, area.bottom);
     let largest = 0;
-    for (const r of turns.sort((p, q) => p.top - q.top)) {
+    for (const r of filled.sort((p, q) => p.top - q.top)) {
       if (y >= end) break;
       if (r.bottom <= y) continue;
       if (r.top > y) largest = Math.max(largest, Math.min(r.top, end) - y);
@@ -262,24 +325,136 @@ export function pageCommand(command, value) {
     return largest > 100 ? Math.round(largest) : 0;
   }
 
+  // Replies with visual blocks are empty when ChatGPT puts them back in the page, until it
+  // has drawn them again. The chat is then much shorter for a moment, which moves the page
+  // or makes the end look near. So while a reply is empty, give it its last known height.
+  function holdHeights(s) {
+    const before = s.heights.size;
+    let changed = false;
+    for (const reply of s.el.querySelectorAll(BLOCKS)) {
+      const id = reply.getAttribute('data-dil-message-id');
+      const height = reply.children.length ? Math.round(reply.getBoundingClientRect().height) : 0;
+      if (!id || !height || s.heights.get(id) === height) continue;
+      s.heights.set(id, height);
+      changed = true;
+    }
+    if (!changed) return;
+    s.style.textContent = [...s.heights].map(([id, height]) =>
+      `[data-dil-message-id="${CSS.escape(id)}"]:empty { min-height: ${height}px !important; }`).join('\n');
+    if (!before) document.head.append(s.style);
+  }
+
+  // Replies with visual blocks, by message ID. pending: those still empty in view or above
+  // it, since one filling in can move everything below it; empty: those in view. plain:
+  // those in view shown as plain text, as {id, top, bottom}, with the extent of the turn in
+  // the panel (CSS px). drawn: how many are drawn in view.
+  function blocks(s) {
+    const b = band(s);
+    const offset = (s.el === root ? 0 : s.el.getBoundingClientRect().top + s.el.clientTop) - s.el.scrollTop;
+    let drawn = 0;
+    const pending = [], empty = [], plain = [];
+    for (const reply of s.el.querySelectorAll(BLOCKS)) {
+      const turn = (reply.closest(TURN) || reply).getBoundingClientRect();
+      if (!turn.height) continue;
+      const r = reply.getBoundingClientRect();
+      if (r.top > b.y + b.height) continue;
+      const inView = r.bottom > b.y || r.top >= b.y; // an empty one can have no height
+      const id = (reply.getAttribute('data-dil-message-id') || '').toLowerCase();
+      if (!reply.children.length) {
+        pending.push(id);
+        if (inView) empty.push(id);
+      } else if (inView && reply.querySelector(PLAIN_TEXT)) {
+        plain.push({id, top: Math.round(turn.top - offset), bottom: Math.round(turn.bottom - offset)});
+      } else if (inView) {
+        drawn++;
+      }
+    }
+    return {pending, empty, plain, drawn};
+  }
+
+  // Message IDs in an element and the elements inside it.
+  function ids(el) {
+    const out = new Set();
+    for (const e of [el, ...el.querySelectorAll(MESSAGE_IDS.map(name => `[${name}]`).join(', '))]) {
+      for (const name of MESSAGE_IDS) for (const id of e.getAttribute(name)?.match(UUID) || []) out.add(id.toLowerCase());
+    }
+    return [...out];
+  }
+
   function read(s) {
-    const first = s.el.querySelector(TURN);
+    holdHeights(s);
+    const rendered = s.el.querySelectorAll(TURN);
+    const first = rendered[0], last = rendered[rendered.length - 1];
     return {top: s.el.scrollTop, height: s.el.clientHeight, total: s.el.scrollHeight, visible: band(s).height,
+      unrendered: unrendered(s), ...blocks(s),
       // Minimized or fully covered windows are reported hidden; Edge then stops drawing
       // them, so screenshots would show stale pixels.
       pageHidden: document.visibilityState === 'hidden',
-      // First rendered turn: changes when older messages load in at the top.
-      first: first?.getAttribute('data-turn-key') || first?.getAttribute('data-message-id') || null};
+      // First rendered turn: changes when older messages load in at the top. The message IDs
+      // in the first and last one tell whether they are the start and the end of the chat.
+      first: first?.getAttribute('data-turn-key') || first?.getAttribute('data-message-id') || null,
+      firstIds: first ? ids(first) : [], lastIds: last ? ids(last) : []};
+  }
+
+  // Scroll up by `px` as a person would. ChatGPT keeps a chat pinned to the bottom until it
+  // sees the user scroll up, so first send the mouse-wheel event a person's scroll makes (a
+  // script's wheel event doesn't scroll by itself).
+  function scrollUp(s, px) {
+    const b = band(s);
+    const x = b.x + b.width / 2, y = b.y + b.height / 2;
+    const under = document.elementFromPoint(x, y);
+    (under && s.el.contains(under) ? under : s.el).dispatchEvent(new WheelEvent('wheel',
+      {deltaY: -px, clientX: x, clientY: y, bubbles: true, cancelable: true, composed: true}));
+    s.el.scrollBy({top: -px, behavior: 'instant'});
+  }
+
+  // Go back to where the user was: to the end of the chat if they were there, else until the
+  // turn that was at the top of the view is in its place again. A screen at a time, until the
+  // page stays put: a longer jump makes ChatGPT lay the chat out anew, which throws the page
+  // somewhere else. Ends at once if the user scrolls or another capture starts, and gives up
+  // if ChatGPT keeps moving the page.
+  function goBack(s) {
+    const USER = ['wheel', 'touchstart', 'pointerdown'];
+    const toEnd = !s.anchor || s.originalTop + s.ch >= s.originalTotal - 2;
+    let until = Date.now() + BACK_MS, still = 0, done = false;
+    let put = null, pushes = 0; // where the page was last put, and how often it didn't stay there
+    const end = event => {
+      if (done || (event && (!event.isTrusted || event.target.id === UI_ID))) return;
+      done = true;
+      for (const type of USER) removeEventListener(type, end, true);
+      s.style.remove();
+    };
+    const step = () => {
+      if (done) return;
+      if (globalThis[KEY] || !shown(s.el) || Date.now() > until || still >= 15) return end();
+      if (document.visibilityState === 'hidden') { // nothing moves in a hidden tab: wait for it
+        until = Date.now() + BACK_MS;
+        setTimeout(step, 1000);
+        return;
+      }
+      if (put !== null && Math.abs(s.el.scrollTop - put) > 2 && ++pushes > 30) return end();
+      const turn = toEnd ? null : turns(s).get(s.anchor[0]);
+      const screen = s.el.clientHeight * 0.9;
+      const by = Math.round(toEnd ? Math.min(screen, s.el.scrollHeight - s.el.clientHeight - s.el.scrollTop) :
+        turn ? turn.top - s.anchor[1].top : s.passed ? -screen : screen);
+      still = Math.abs(by) < 2 && !s.el.querySelector(`${BLOCKS}:empty`) ? still + 1 : 0;
+      if (by <= -2) scrollUp(s, -by);
+      else if (by >= 2) s.el.scrollBy({top: by, behavior: 'instant'});
+      put = s.el.scrollTop;
+      setTimeout(step, 100);
+    };
+    for (const type of USER) addEventListener(type, end, {capture: true, passive: true});
+    step();
   }
 
   function restore(s) {
     clearTimeout(s.timer);
     for (const [el, [v, priority]] of s.hidden) el.style.setProperty('visibility', v, priority);
     s.hidden.clear();
-    // Older messages load in above during capture, so keep the same distance from the bottom.
-    const top = Math.max(0, s.el.scrollHeight - (s.originalTotal - s.originalTop));
-    if (s.el.isConnected) s.el.scrollTo({top, left: s.originalLeft, behavior: 'instant'});
+    for (const [el, styles] of s.grown) for (const [name, v, priority] of styles) el.style.setProperty(name, v, priority);
+    s.grown.clear();
     if (globalThis[KEY] === s) delete globalThis[KEY];
+    goBack(s);
   }
 
   try {
@@ -289,23 +464,20 @@ export function pageCommand(command, value) {
     }
     if (command === 'init') {
       if (globalThis[KEY]) restore(globalThis[KEY]);
-      // The column: the transcript element (current UI) or the union of messages.
       const transcript = [...document.querySelectorAll(TRANSCRIPT)].find(shown) || null;
       const units = transcript ? [transcript] : [...document.querySelectorAll(TURN)].filter(shown);
       if (!units.length) throw new Error('Could not find the conversation on this page');
       const el = findContainer(units[0], units.at(-1));
-      let left = Infinity, right = -Infinity;
-      for (const m of units) {
-        const r = m.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) { left = Math.min(left, r.left); right = Math.max(right, r.right); }
-      }
-      if (!(right > left)) throw new Error('Could not measure the conversation column');
       const s = {
-        el, transcript, originalTop: el.scrollTop, originalLeft: el.scrollLeft, originalTotal: el.scrollHeight,
-        left: left - COLUMN_PAD, right: right + COLUMN_PAD,
-        vw: innerWidth, vh: innerHeight, cw: el.clientWidth, ch: el.clientHeight,
-        snapshot: null, images: new Set(), hidden: new Map(), timer: 0,
+        el, transcript, originalTop: el.scrollTop, originalTotal: el.scrollHeight,
+        prepared: null, snapshot: null, hidden: new Map(), grown: new Map(), timer: 0,
+        heights: new Map(), style: document.createElement('style'),
       };
+      measure(s);
+      // The turn at the top of the view, to come back to, as [key, where it is]. passed:
+      // whether the capture has got to it on its way down.
+      s.anchor = [...turns(s)].find(([, t]) => t.bottom > 0);
+      s.passed = false;
       globalThis[KEY] = s;
       s.timer = setTimeout(() => restore(s), WATCHDOG_MS);
       placeUi(s);
@@ -322,27 +494,24 @@ export function pageCommand(command, value) {
     clearTimeout(s.timer);
     s.timer = setTimeout(() => restore(s), WATCHDOG_MS);
     if (innerWidth !== s.vw || innerHeight !== s.vh || s.el.clientWidth !== s.cw || s.el.clientHeight !== s.ch) {
-      throw new Error('Window or layout changed during capture');
+      // Until the first frame the panel may still change, such as when a chat that is still
+      // loading gets long enough for a scrollbar: measure it again.
+      if (s.snapshot || innerWidth !== s.vw || innerHeight !== s.vh) throw new Error('Window or layout changed during capture');
+      measure(s);
     }
     if (command === 'scroll') s.el.scrollTo({top: value, behavior: 'instant'});
-    if (command === 'up') {
-      // Scroll up by `value` px as a person would. ChatGPT keeps a chat pinned to the
-      // bottom until it sees the user scroll up, so first send the mouse-wheel event
-      // a person's scroll makes (a script's wheel event doesn't scroll by itself).
-      const b = band(s);
-      const x = b.x + b.width / 2, y = b.y + b.height / 2;
-      const under = document.elementFromPoint(x, y);
-      (under && s.el.contains(under) ? under : s.el).dispatchEvent(new WheelEvent('wheel',
-        {deltaY: -value, clientX: x, clientY: y, bubbles: true, cancelable: true, composed: true}));
-      s.el.scrollBy({top: -value, behavior: 'instant'});
-    }
+    if (command === 'up') scrollUp(s, value);
     if (command === 'prepare') {
       placeUi(s);
+      const grown = growScrollers(s);
       const hidden = hideOverlays(s);
-      return {...read(s), crop: band(s), hidden, pendingImages: pendingImages(s), unrendered: unrendered(s),
-        moved: moved(s), newImages: newImages(s), messages: messagesInView(s)};
+      s.prepared = turns(s);
+      s.passed ||= s.prepared.has(s.anchor?.[0]);
+      return {...read(s), crop: band(s), hidden, grown, pendingImages: pendingImages(s),
+        ...sinceLastFrame(s, s.prepared), images: imagesInView(s), messages: messagesInView(s)};
     }
-    if (command === 'read' && value === 'snapshot') s.snapshot = edges(s);
+    // The frame was taken right after the last 'prepare': keep what that saw to compare with.
+    if (command === 'read' && value === 'snapshot') s.snapshot = s.prepared;
     return read(s);
   } catch (error) {
     return {error: String(error?.message || error)};
@@ -363,7 +532,7 @@ export async function pageFetchImage(src) {
   });
   let fetchError;
   try {
-    const response = await fetch(src, {credentials: 'include'});
+    const response = await fetch(src, {credentials: 'include', signal: AbortSignal.timeout(60000)});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     if (!blob.type.startsWith('image/')) throw new Error(`not an image (${blob.type || 'unknown type'})`);

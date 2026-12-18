@@ -1,16 +1,23 @@
 import { pageCommand, pageFetchImage } from './page.js';
-import { pageChatFiles, pageFileChunk, fileNames } from './files.js';
+import { pageConversation, pageFileChunk, fileNames } from './files.js';
 
 const OVERLAP = 0.15;        // fraction of each screenshot repeated at the top of the next one
-const SETTLE_MS = 850;       // wait after scrolling; also keeps us under Chromium's 2 captures/sec
-const LOAD_WAIT_MS = 4000;   // extra wait, at most, for turns and images in view to render
-const HIDDEN_WAIT_MS = 5 * 60 * 1000; // how long to wait for a minimized or covered window
+const SETTLE_MS = 850;       // wait after scrolling, and after something was drawn late; also keeps us under Chromium's 2 captures/sec
+const LOAD_WAIT_MS = 20000;  // extra wait, at most, for turns and images in view to render (ChatGPT can take 10+ s)
+const HIDDEN_MS = 4000;      // the window minimized or covered for this long: say the capture is paused
+const HIDDEN_WAIT_MS = 5 * 60 * 1000; // and how long to wait for it then
 const CLIMB_MS = 400;        // pause after each step up, so ChatGPT can load older messages
 const FIRST_STEP = 80;       // CSS px: the first step up is small (see climb)
 const TOP_QUIET_MS = 8000;   // at the top this long with nothing older loading: it's the start
 const CLIMB_STUCK = 6;       // steps up in a row that get no higher: give up
 const CLIMB_PUSHBACKS = 8;   // times the page may be moved back down while scrolling up
 const MOVE_RETRIES = 3;      // attempts to put the page back where a screenshot should be taken
+const MIN_OVERLAP = 8;       // CSS px: overlapping the previous screenshot by less is a gap; go back
+const MIN_STEP = 0.25;       // moving on from the previous screenshot by less (of a screen) isn't worth one...
+const STEP_TRIES = 12;       // ...so first scroll on, at most this many times per screenshot
+const REDRAW_AWAY = 3;       // visual blocks shown as plain text: go this many screens away, so ChatGPT drops
+                             // the reply from the page, and come back to have them drawn
+const REDRAW_PAUSES_MS = [1500, 4000, 8000, 10000]; // time away in each attempt; must stay under page.js's WATCHDOG_MS
 const STALE_RETRIES = 8;     // retries when a screenshot comes back identical to the previous one
 const MAX_FRAMES = 500;
 const MAX_BYTES = 1024 ** 3; // everything is held in memory until the ZIP is built; ZIPs stop at 4 GiB
@@ -108,6 +115,7 @@ function note(j, text) {
 const seconds = ms => `${(ms / 1000).toFixed(1)} s`;
 const megabytes = bytes => `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+const replies = n => n === 1 ? '1 reply' : `${n} replies`;
 
 async function status(tabId, badge, title) {
   try {
@@ -125,6 +133,13 @@ async function inject(j, func, args) {
 }
 const page = (j, command, value = null) => inject(j, pageCommand, [command, value]);
 
+// Do something slow (a download) while staying in touch with the page, which undoes its
+// changes after 15 s without a command.
+async function inTouch(j, action) {
+  const timer = setInterval(() => void page(j, 'read').catch(() => {}), 5000);
+  try { return await action(); } finally { clearInterval(timer); }
+}
+
 // Update the progress card; never let it break a capture.
 async function ui(j, text, options = {}) {
   try { await page(j, 'ui', {text, ...options}); } catch { /* Tab closed or navigated. */ }
@@ -140,6 +155,65 @@ async function verify(j) {
 
 const atBottom = r => r.top + r.height >= r.total - 2;
 
+// The conversation's ID, from a chatgpt.com/c/<id> URL (also inside a project or GPT).
+const conversationOf = url => /^\/(?:.*\/)?c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+  .exec(new URL(url).pathname)?.[1]?.toLowerCase();
+
+// What the whole chat holds, from ChatGPT's API, before scrolling: its messages, to know
+// when the start has loaded and to check each one made it into a screenshot, and the
+// pictures in its replies' visual blocks, with their full-size originals (see
+// pageConversation). null if it can't be read; the capture then goes by the page alone.
+async function readOutline(j) {
+  const conversation = conversationOf(j.url);
+  if (!conversation) return null;
+  try {
+    await ui(j, 'Looking up what the chat holds…', {progress: 0, actions: ['stop']});
+    const {outline, messages, via} = await inTouch(j, () => inject(j, pageConversation, [conversation, {outline: true}]));
+    const full = new Map(outline.pictures.map(p => [p.src, p.full]));
+    note(j, `Read the chat through ChatGPT's API (${via}): ${count(messages, 'message')}, ` +
+      `${outline.yours.length} from you, and ${count(full.size, 'picture')} in visual blocks`);
+    return outline.ids.length ? {...outline, ids: new Set(outline.ids), full} : null;
+  } catch (error) {
+    note(j, `Could not read the chat through ChatGPT's API (${error.message}); going by the page alone`);
+    return null;
+  }
+}
+
+// Whether the first rendered turn in a reading is the chat's first, by the message IDs in
+// it: true or false, or null when that can't be told (no outline, or none of those IDs is
+// one the API knows, as when ChatGPT changes its markup).
+function showsStart(r, outline) {
+  if (!outline || !r.firstIds.some(id => outline.ids.has(id))) return null;
+  return outline.start.some(id => r.firstIds.includes(id));
+}
+
+// Likewise, whether the last rendered turn is the chat's last.
+function showsEnd(r, outline) {
+  if (!outline?.last.length || !r.lastIds.some(id => outline.ids.has(id))) return null;
+  return outline.last.some(id => r.lastIds.includes(id));
+}
+
+// Keep the original file of a picture in the chat; returns what the offscreen page says
+// about it, with how it was got (via). Pictures in replies are on images.openai.com, which
+// doesn't let chatgpt.com read them, so the extension's own page downloads them (host
+// permission). For those in visual blocks the page shows a copy at most 860 px tall, and
+// ChatGPT's API names the full-size original. Other pictures (your uploads, generated
+// images) are on chatgpt.com and are downloaded inside the tab with its cookies.
+async function saveImage(j, src, outline) {
+  const keep = async (url, via) => ({...await offscreen({type: 'image', jobId: j.id, url}), via});
+  const full = outline?.full.get(src);
+  if (full) {
+    try {
+      return await keep(full, 'full-size download');
+    } catch (error) {
+      note(j, `Could not download a picture's full-size original (${error.message}); saving the copy shown instead`);
+    }
+  }
+  if (/^https:\/\/images\.openai\.com\//.test(src)) return keep(src, 'download');
+  const {dataUrl, via} = await inject(j, pageFetchImage, [src]);
+  return keep(dataUrl, via);
+}
+
 // Screenshots and images share one numbered sequence in reading order: 01-screenshot.png,
 // then the images that first appear in it (02-image.jpg), then 03-screenshot.png and so
 // on. Each gets its number as it is captured; the file names are given at the end, when
@@ -148,13 +222,37 @@ async function run(j) {
   const frames = [];      // screenshots: {n, key, scrollTop, ...}; n is the place in the sequence
   const images = [];      // full-size conversation images: {n, key, ext, after: n of the screenshot, ...}
   const imageErrors = []; // images that could not be saved, and why
+  const imagesSeen = new Set(); // their addresses on the page, saved or not
   const shown = new Map(); // message ID -> [first, last] screenshot (n) that shows it
   const gapRisk = [];     // screenshots (n) that may not overlap the previous one
+  const undrawn = new Map(); // ID of a reply with visual blocks -> the screenshots (n) showing it empty or as plain text
+  let outline = null;     // what the whole chat holds, from ChatGPT's API (see readOutline)
   let n = 0;              // the last number used
   let info = null;
   let complete = false;   // reached the bottom
   let notAtTop = false;   // the first screenshot isn't the top of the conversation
   let reason = null;      // why the result is partial; null means complete
+  // Keep the original file of an image, under the next number, after the last screenshot.
+  const keepImage = async ({src, role, notShown}) => {
+    if (imagesSeen.has(src)) return;
+    imagesSeen.add(src);
+    const frame = frames.at(-1);
+    try {
+      const out = await inTouch(j, () => saveImage(j, src, outline));
+      j.bytes += out.bytes;
+      images.push({n: ++n, key: out.key, ext: out.ext, after: frame.n, role, width: out.width, height: out.height, via: out.via, ...(notShown ? {notShown} : {})});
+      note(j, `#${n} image: ${role || 'unknown'} image, ${out.width ?? '?'}×${out.height ?? '?'} px, via ${out.via}` +
+        (notShown ? `; never on screen, from reply ${notShown.messageId}` : ''));
+    } catch (error) {
+      imageErrors.push({after: frame.n, role, error: error.message, ...(notShown ? {notShown} : {})});
+      note(j, `An image in ${notShown ? `reply ${notShown.messageId}, never on screen,` : `#${frame.n} screenshot`} could not be saved: ${error.message}`);
+    }
+  };
+  // Pictures of the replies captured that were never on screen: behind a tab or a list item
+  // to click, or in visual blocks shown as plain text. messagesInView: leave out those replies.
+  const unseenPictures = (messagesInView = []) => (outline?.pictures || [])
+    .filter(p => shown.has(p.message) && !messagesInView.includes(p.message) && !imagesSeen.has(p.src))
+    .map(p => ({src: p.src, role: 'assistant', notShown: {messageId: p.message, ...(p.title ? {title: p.title} : {})}}));
   try {
     note(j, `Started on ${j.url} (extension ${chrome.runtime.getManifest().version}, ${new Date(j.t0).toISOString()})`);
     await status(j.tabId, '...', 'Capturing; click again to stop');
@@ -169,15 +267,23 @@ async function run(j) {
     j.base = `ChatGPT-Capture/${title}_${stamp}`;
     note(j, `Found the conversation "${info.title}": ${info.total} px tall, at scrollTop ${Math.round(info.top)}; ` +
       `viewport ${info.viewportWidth}×${info.viewportHeight} at ${info.dpr}x; will save a ZIP in Downloads/ChatGPT-Capture/`);
-    let top = await climb(j); // the top as last seen, to check nothing older loads before screenshot 1
+    outline = await readOutline(j);
+    let top = await climb(j, outline); // the top as last seen, to check nothing older loads before screenshot 1
     if (!top) return;
+    if (showsStart(top, outline) === false) notAtTop = true;
 
     let want = 0;        // scrollTop the next screenshot should be taken at
     let moveTries = 0;
+    let backTries = 0;   // times this screenshot went back to close a gap or start a reply over
+    let stepTries = 0;   // times it scrolled on to get past the previous one
+    let redraws = 0;     // times it had ChatGPT draw visual blocks again
+    let cannotDraw = false; // that didn't help: don't try again until ChatGPT draws some
+    const gaveUp = new Set(); // replies that never got drawn while waiting: don't wait for them again
+    const pending = r => r.pending.filter(id => !gaveUp.has(id)).length; // replies to wait for
+    const busy = r => r.pendingImages || r.unrendered || pending(r) || r.grown || r.pageHidden;
     let lastTop = -1;
     let lastHash = null; // checksum of the previous screenshot's pixels
     let staleTries = 0;
-    const carry = [];    // images found in a pass that had to be retried
     while (await verify(j)) {
       if (frames.length >= MAX_FRAMES || j.bytes >= MAX_BYTES) {
         reason = `Size limit reached (${count(frames.length, 'screenshot')}, ${megabytes(j.bytes)})`;
@@ -185,41 +291,55 @@ async function run(j) {
       }
       await sleep(SETTLE_MS);
       let s = await page(j, 'prepare');
-      const found = [...carry.splice(0), ...s.newImages];
       const waitStart = Date.now();
-      const waitedFor = new Set();
-      for (const until = Date.now() + LOAD_WAIT_MS; (s.pendingImages || s.unrendered || s.pageHidden) && Date.now() < until;) {
-        if (s.unrendered) waitedFor.add(`turns to render (${s.unrendered} px blank)`);
-        if (s.pendingImages) waitedFor.add(`${s.pendingImages} image(s) to load`);
-        if (s.pageHidden) waitedFor.add('the window to be visible');
+      const most = {blank: 0, images: 0, blocks: 0, hidden: false}; // the most waited for at once
+      let grown = 0, told = false;
+      // Wait until everything in view is drawn. If anything was drawn late, give it a moment
+      // longer to fade in: a form's selected option was once caught halfway.
+      let calm = busy(s) ? null : 0; // since when nothing is busy
+      while (!j.stopped && Date.now() - waitStart < (s.pageHidden ? HIDDEN_MS : LOAD_WAIT_MS) && (calm === null || Date.now() - calm < SETTLE_MS)) {
+        grown += s.grown;
+        most.blank = Math.max(most.blank, s.unrendered);
+        most.images = Math.max(most.images, s.pendingImages);
+        most.blocks = Math.max(most.blocks, pending(s));
+        most.hidden ||= s.pageHidden;
+        if (!told && Date.now() - waitStart > 2000 && !s.pageHidden) {
+          told = true;
+          await ui(j, 'Waiting for ChatGPT to finish drawing this part of the chat…', {progress: Math.min(1, (s.top + s.height) / s.total), actions: ['stop']});
+        }
         await sleep(250);
         s = await page(j, 'prepare');
-        found.push(...s.newImages);
+        calm = busy(s) ? null : calm ?? Date.now();
       }
-      if (waitedFor.size) {
-        const gaveUp = s.pendingImages || s.unrendered ? '; still not ready, capturing anyway' : '';
-        note(j, `Waited ${seconds(Date.now() - waitStart)} at scrollTop ${Math.round(s.top)} for ${[...waitedFor].join(', ')}${gaveUp}`);
+      if (j.stopped) break;
+      const waitedFor = [most.blank && `turns to render (up to ${most.blank} px blank)`, most.images && `${most.images} image(s) to load`,
+        most.blocks && `ChatGPT to draw the visual blocks of ${replies(most.blocks)}`, most.hidden && 'the window to be visible'].filter(Boolean);
+      if (waitedFor.length) {
+        const ready = !s.pendingImages && !s.unrendered && !pending(s);
+        note(j, `Waited ${seconds(Date.now() - waitStart)} at scrollTop ${Math.round(s.top)} for ${waitedFor.join(', ')}${ready ? '' : '; still not ready, going on anyway'}`);
       }
+      if (!s.pageHidden) for (const id of s.pending) gaveUp.add(id);
       // A minimized or covered window isn't drawn, so screenshots would be stale.
       if (s.pageHidden) {
-        carry.push(...found);
         if (!await waitWhileHidden(j)) break;
         continue; // visible again: redo this position
       }
       if (s.crop.width < 50 || s.crop.height < 50) throw new Error('Conversation area is too small to capture');
       if (s.hidden) note(j, `Hid ${s.hidden} element(s) drawn over the conversation (title bar, message box, fades…)`);
+      if (grown) note(j, `Grew ${count(grown, 'block')} that scrolled on ${grown === 1 ? 'its' : 'their'} own, such as long code, to show all of ${grown === 1 ? 'it' : 'them'}`);
       // ChatGPT can move the page by itself (it threw one back to the bottom). The first
       // screenshot must be the top, with nothing older loaded since scrolling up ended; a
-      // later one must not be over a screen past where we scrolled.
-      const older = !frames.length && (s.first !== top.first || s.total > top.total + s.height / 2);
+      // later one must not be over a screen past where we scrolled. Without the outline, a
+      // much taller chat means older messages too, unless replies were still being drawn.
+      const older = !frames.length && (showsStart(top, outline) ? s.top <= 0.5 && showsStart(s, outline) === false :
+        s.first !== top.first || (s.total > top.total + s.height / 2 && !top.pending.length));
       if (frames.length ? s.top > want + s.height : s.top > 0.5 || older) {
         if (moveTries++ < MOVE_RETRIES) {
           note(j, (older ? `Older messages appeared at the top (now ${s.total} px tall)` :
             `The page moved by itself to scrollTop ${Math.round(s.top)} (expected ${Math.round(want)})`) +
             `; going back (${moveTries}/${MOVE_RETRIES})`);
-          carry.push(...found);
           if (!frames.length) {
-            if (!(top = await climb(j))) break;
+            if (!(top = await climb(j, outline))) break;
           } else {
             await page(j, 'up', FIRST_STEP); // tell ChatGPT the user scrolled up, so it lets go
             await sleep(300);
@@ -231,7 +351,67 @@ async function run(j) {
         note(j, `Could not get back to scrollTop ${Math.round(want)}; taking the screenshot at ${Math.round(s.top)}`);
       }
 
-      const captured = s.top > lastTop + 0.5;
+      // ChatGPT drew a reply only after the previous screenshot, which shows it empty or as
+      // plain text: take that reply again from its start.
+      const retake = !!s.redrawn;
+      if (retake && s.redrawn.top < 0 && backTries < MOVE_RETRIES) {
+        backTries++;
+        note(j, `ChatGPT drew a reply only after #${frames.at(-1).n} screenshot; going back to its start to take it again (${backTries}/${MOVE_RETRIES})`);
+        want = (await page(j, 'scroll', Math.max(0, s.top + s.redrawn.top - Math.round(s.visible * OVERLAP)))).top;
+        continue;
+      }
+      // Measured, not assumed: how much of the previous screenshot this view repeats. Content
+      // can move up after a screenshot (a reply above gets shorter), so this view may no
+      // longer reach the previous one: go back to close the gap.
+      const overlap = frames.length && s.moved !== null ? Math.round(s.visible - s.moved) : null;
+      if (!retake && overlap !== null && overlap < MIN_OVERLAP && backTries < MOVE_RETRIES) {
+        backTries++;
+        const back = Math.round(s.visible * OVERLAP) - overlap;
+        note(j, `The chat moved up since #${frames.at(-1).n} screenshot: this view would leave ` +
+          (overlap < 0 ? `a ${-overlap} px gap` : `only ${overlap} px of overlap`) +
+          `; going back ${back} px (${backTries}/${MOVE_RETRIES})`);
+        want = (await page(j, 'scroll', Math.max(0, s.top - back))).top;
+        continue;
+      }
+      // Or the page was moved back, and this view shows little or nothing new: scroll on.
+      const behind = overlap !== null ? s.moved < s.visible * MIN_STEP : s.top < lastTop;
+      if (frames.length && !retake && behind && !atBottom(s) && stepTries < STEP_TRIES) {
+        if (!stepTries++) note(j, `The page is back at scrollTop ${Math.round(s.top)}, where #${frames.at(-1).n} screenshot shows nearly everything; scrolling on`);
+        const step = Math.round(s.visible * (1 - OVERLAP));
+        want = (await page(j, 'scroll', Math.min(s.total - s.height, s.top + (overlap !== null ? Math.min(step, step - s.moved) : step)))).top;
+        continue;
+      }
+      // Visual blocks ChatGPT gave up on and showed as plain text, without their pictures. It
+      // draws them again when the reply is put in the page anew: go far enough away that
+      // ChatGPT drops the reply, then come back. Not in a chat too short to leave the reply,
+      // and not for a reply already in a screenshot that way.
+      const fresh = s.plain.filter(reply => !undrawn.has(reply.id));
+      if (fresh.length && !cannotDraw && redraws < REDRAW_PAUSES_MS.length) {
+        const from = Math.min(...fresh.map(reply => reply.top)), to = Math.max(...fresh.map(reply => reply.bottom));
+        const away = REDRAW_AWAY * s.height;
+        const target = from - away - s.height >= 0 ? from - away - s.height : to + away <= s.total - s.height ? to + away : null;
+        if (target !== null) {
+          const pause = REDRAW_PAUSES_MS[redraws++];
+          note(j, `ChatGPT showed the visual blocks of ${replies(fresh.length)} at scrollTop ${Math.round(s.top)} as plain text; ` +
+            `going away for ${seconds(pause)} and back so it draws them again (${redraws}/${REDRAW_PAUSES_MS.length})`);
+          await ui(j, 'ChatGPT showed part of the chat as plain text. Having it drawn again…', {progress: Math.min(1, (s.top + s.height) / s.total), actions: ['stop']});
+          await page(j, 'scroll', target);
+          for (const until = Date.now() + pause; Date.now() < until && !j.stopped;) await sleep(250);
+          want = (await page(j, 'scroll', s.top)).top;
+          continue;
+        }
+      }
+      // Replies that have left the view: first save their pictures that were never on screen,
+      // so these follow the last screenshot showing the reply. Then look at this view again.
+      const unseen = unseenPictures(s.messages);
+      if (unseen.length) {
+        for (const picture of unseen) await keepImage(picture);
+        continue;
+      }
+      // Take a screenshot if this view shows something new: by how far the turns' edges moved
+      // where that can be measured, else by the scroll position.
+      const captured = retake || (overlap !== null ? s.moved > 0.5 : s.top > lastTop + 0.5);
+      if (!captured && overlap !== null) lastTop = s.top; // the same view, though its position may have shifted
       if (captured) {
         if (s.hidden) await sleep(150); // let the page repaint without the overlays
         if (!await verify(j)) break;
@@ -241,7 +421,6 @@ async function run(j) {
         } catch (error) { // e.g. the window was minimized a moment ago
           if (staleTries++ >= STALE_RETRIES) throw error;
           note(j, `Screenshot failed (${error.message}); retrying (${staleTries}/${STALE_RETRIES})`);
-          carry.push(...found);
           await sleep(1000);
           continue;
         }
@@ -253,7 +432,6 @@ async function run(j) {
           await offscreen({type: 'drop', jobId: j.id, key: out.key});
           staleTries++;
           note(j, `#${n + 1} screenshot came out identical to the previous one although the page scrolled (screen not redrawn); retaking (${staleTries}/${STALE_RETRIES})`);
-          carry.push(...found);
           await sleep(1000);
           continue;
         }
@@ -262,13 +440,14 @@ async function run(j) {
         staleTries = 0;
         lastHash = out.hash;
         j.bytes += out.bytes;
-        // Measured, not assumed: how much of the previous screenshot this one repeats.
-        const overlap = frames.length && s.moved !== null ? Math.round(s.visible - s.moved) : null;
         frames.push({
           n: ++n, key: out.key, scrollTop: Math.round(s.top), scrollHeight: s.total, width: out.width, height: out.height,
-          ...(overlap !== null ? {overlapWithPrevious: overlap} : {}),
+          ...(overlap !== null ? {overlapWithPrevious: Math.min(overlap, Math.round(s.visible))} : {}),
+          ...(retake ? {startsReplyOver: true} : {}),
           ...(s.pendingImages ? {imagesStillLoading: s.pendingImages} : {}),
           ...(s.unrendered ? {blankPx: s.unrendered} : {}),
+          ...(s.empty.length ? {repliesNotDrawn: s.empty.length} : {}),
+          ...(s.plain.length ? {plainTextBlocks: s.plain.length} : {}),
           ...(stale ? {sameAsPrevious: true} : {}),
         });
         for (const id of s.messages || []) {
@@ -279,31 +458,33 @@ async function run(j) {
         // No overlap measured after the first screenshot: nothing from the previous one is
         // still in the page, so it jumped rather than scrolled.
         const unmeasured = frames.length > 1 && overlap === null;
-        if ((overlap !== null && overlap < 8) || unmeasured || s.unrendered || stale) gapRisk.push(n);
+        if ((overlap !== null && overlap < MIN_OVERLAP) || unmeasured || (s.unrendered && !s.empty.length) ||
+          (retake && s.redrawn.top < 0) || stale) gapRisk.push(n);
+        if (retake) for (const id of s.redrawn.ids) undrawn.delete(id);
+        for (const id of [...s.empty, ...s.plain.map(reply => reply.id)]) undrawn.set(id, [...(undrawn.get(id) || []), n]);
+        if (redraws && fresh.length) { // don't spend that long on every screenshot
+          cannotDraw = true;
+          note(j, 'ChatGPT still shows visual blocks as plain text; taking them that way until it draws some again');
+        } else if (s.drawn) {
+          cannotDraw = false;
+        }
         note(j, `#${n} screenshot: scrollTop ${Math.round(s.top)} of ${s.total}, ${out.width}×${out.height} px` +
-          (overlap !== null ? `, overlap ${overlap} px` : '') +
+          (retake ? ', starts a reply over' : overlap !== null ? `, overlap ${overlap} px` : '') +
           (unmeasured ? ', overlap could not be measured (the page jumped?)' : '') +
           (s.unrendered ? `, ${s.unrendered} px not rendered` : '') +
+          (s.empty.length ? `, ${replies(s.empty.length)} not drawn yet` : '') +
+          (s.plain.length ? `, ${replies(s.plain.length)} with visual blocks shown as plain text` : '') +
           (s.pendingImages ? `, ${s.pendingImages} image(s) still loading` : ''));
         lastTop = s.top;
-        moveTries = 0;
+        moveTries = backTries = stepTries = redraws = 0;
       }
 
       // Images that came into view: keep the original file, numbered right after the
       // screenshot that shows them.
-      const frame = frames.at(-1);
-      for (const image of frame ? found : []) {
+      const found = frames.length ? s.images.filter(image => !imagesSeen.has(image.src)) : [];
+      for (const image of found) {
         if (!await verify(j)) break;
-        try {
-          const got = await inject(j, pageFetchImage, [image.src]);
-          const out = await offscreen({type: 'image', jobId: j.id, dataUrl: got.dataUrl});
-          j.bytes += out.bytes;
-          images.push({n: ++n, key: out.key, ext: out.ext, after: frame.n, role: image.role, width: out.width, height: out.height, via: got.via});
-          note(j, `#${n} image: ${image.role || 'unknown'} image, ${out.width ?? '?'}×${out.height ?? '?'} px, via ${got.via}`);
-        } catch (error) {
-          imageErrors.push({after: frame.n, role: image.role, error: error.message});
-          note(j, `An image in #${frame.n} screenshot could not be saved: ${error.message}`);
-        }
+        await keepImage(image);
       }
 
       if (captured || found.length) {
@@ -317,10 +498,29 @@ async function run(j) {
       if (atBottom(latest)) {
         await sleep(SETTLE_MS); // give late-loading content a chance to extend the page
         latest = await page(j, 'read');
-        if (atBottom(latest)) {
+        // While replies are placeholders or not drawn yet, the chat is far shorter than it
+        // really is, so this can look like the bottom; wait for them to fill in and extend the page.
+        for (const until = Date.now() + LOAD_WAIT_MS; !j.stopped && atBottom(latest) && (latest.unrendered || pending(latest)) && Date.now() < until;) {
+          await sleep(250);
+          latest = await page(j, 'read');
+        }
+        // ChatGPT can hold only part of the chat in the page: it drops newer messages when you
+        // are far above them, and loads them again once you get to the end of what it holds. So
+        // until the chat's last message shows, nudge it, as climb does at the top.
+        const end = latest.total;
+        for (const until = Date.now() + 3 * TOP_QUIET_MS; !j.stopped && !latest.pageHidden && atBottom(latest) && showsEnd(latest, outline) === false && Date.now() < until;) {
+          await page(j, 'scroll', Math.max(0, latest.top - 300));
+          await sleep(100);
+          await page(j, 'scroll', latest.total);
+          await sleep(CLIMB_MS);
+          latest = await page(j, 'read');
+        }
+        if (latest.total > end + latest.height / 2) note(j, `Newer messages loaded: now ${latest.total} px tall`);
+        if (latest.pageHidden && showsEnd(latest, outline) === false) continue; // nothing may load meanwhile: wait for the window first
+        if (atBottom(latest) && !j.stopped) {
           if (latest.top > lastTop + 0.5) continue; // the position shifted; capture it first
           complete = true;
-          note(j, `Reached the bottom (${latest.total} px)`);
+          note(j, `Reached the bottom (${latest.total} px)` + (showsEnd(latest, outline) === false ? `, though the chat's last message has not appeared after ${seconds(3 * TOP_QUIET_MS)}` : ''));
           break;
         }
       }
@@ -330,6 +530,8 @@ async function run(j) {
       if (after.top <= latest.top + 0.5) throw new Error('Scrolling stalled before reaching the bottom');
       want = after.top;
     }
+    // The last replies' pictures that were never on screen.
+    if (!j.cancelled) for (const picture of unseenPictures()) await keepImage(picture);
   } catch (error) {
     reason = `Error: ${error.message}`;
     console.error('Capture failed', error);
@@ -342,8 +544,31 @@ async function run(j) {
     for (const f of frames) f.file = numbered(f.n, 'screenshot', 'png');
     for (const i of images) i.file = numbered(i.n, 'image', i.ext);
     const screenshot = num => frames.find(f => f.n === num)?.file;
-    if (complete && gapRisk.length) reason = `Content was still loading, moved, or not redrawn at ${gapRisk.map(screenshot).join(', ')}; check for a gap there`;
+    const named = nums => nums.length > 5 ? `${nums.length} screenshots from ${screenshot(nums[0])} to ${screenshot(nums.at(-1))}` : nums.map(screenshot).join(', ');
+    if (complete && gapRisk.length) reason = `Content was still loading, moved, or not redrawn at ${named(gapRisk)}; check for a gap there`;
     if (complete && notAtTop) reason = [reason, 'the first screenshot is not the top of the conversation'].filter(Boolean).join('; ');
+    if (complete && undrawn.size) {
+      const notDrawn = [...new Set([...undrawn.values()].flat())].sort((a, b) => a - b);
+      reason = [reason, `ChatGPT did not draw the visual blocks (cards, forms, pictures) in ${named(notDrawn)}, or showed them as plain text; ` +
+        'reload the chat and capture it again'].filter(Boolean).join('; ');
+    }
+    // Each message you sent, and the last reply, must be in a screenshot. Not checked if
+    // none of them is: then the page's message IDs no longer match the API's.
+    if (complete && outline) {
+      const unseen = outline.yours.filter(id => !shown.has(id));
+      const endSeen = !outline.end.length || outline.end.some(id => shown.has(id));
+      if (!outline.ids.size || ![...outline.ids].some(id => shown.has(id))) {
+        note(j, 'Could not check that every message is in a screenshot: the page\'s message IDs don\'t match ChatGPT\'s API');
+      } else if (unseen.length || !endSeen) {
+        const missing = [unseen.length && `${count(unseen.length, 'message')} you sent`, !endSeen && 'the last reply'].filter(Boolean).join(' and ');
+        note(j, `Not in any screenshot: ${missing}${unseen.length ? ` (${unseen.join(', ')})` : ''}`);
+        reason = [reason, `${missing} did not appear in any screenshot`].filter(Boolean).join('; ');
+      } else {
+        const sent = outline.yours.length;
+        const checked = [sent && `${sent === 1 ? 'the message' : `all ${sent} messages`} you sent`, outline.end.length && 'the last reply'].filter(Boolean);
+        if (checked.length) note(j, `Checked against ChatGPT's API: the screenshots show ${checked.join(' and ')}`);
+      }
+    }
     const {files, fileErrors, stopped} = frames.length ? await addChatFiles(j, shown, complete, screenshot) : {files: [], fileErrors: []};
     if (stopped) reason ||= 'Stopped before all the files the chat created were saved';
     note(j, `Finished in ${seconds(Date.now() - j.t0)}: ${reason ? `partial (${reason})` : 'complete'}; ` +
@@ -365,10 +590,11 @@ async function run(j) {
 // screen at a time, pausing so ChatGPT can load older messages, until it can't go any
 // higher and nothing older loads. Jumping straight to the top doesn't work: ChatGPT
 // keeps a chat pinned to the bottom until the user scrolls up, and kept throwing the
-// page back down. A small first step is enough for it to let go. Returns the last
-// reading at the top, or null if the capture was stopped; throws if the page keeps
-// being moved back down.
-async function climb(j) {
+// page back down. A small first step is enough for it to let go. With the chat's outline
+// from ChatGPT's API, the top is the start once the chat's first message shows there.
+// Returns the last reading at the top, or null if the capture was stopped; throws if the
+// page keeps being moved back down.
+async function climb(j, outline) {
   const fromBottom = r => r.total - r.top - r.height;
   const start = Date.now();
   let r = await page(j, 'read');
@@ -408,12 +634,20 @@ async function climb(j) {
         {progress: 0, actions: ['stop']});
     }
     if (now.top <= 1) {
-      // At the top. It's the start once nothing older has loaded for a while.
+      // At the top: the start if the chat's first message shows. Without the outline, once
+      // nothing older has loaded for a while; when the outline says older messages are still
+      // to come, after a longer while.
       stuck = 0;
+      const first = showsStart(now, outline);
+      const size = `${now.total} px tall` + (now.total !== startTotal ? ` (was ${startTotal} px)` : '');
+      if (first) {
+        note(j, `At the top after ${seconds(Date.now() - start)}, at the chat's first message: ${size}`);
+        return now;
+      }
       if (loaded || quietSince === null) quietSince = Date.now();
-      else if (Date.now() - quietSince >= TOP_QUIET_MS) {
-        note(j, `At the top after ${seconds(Date.now() - start)}: ${now.total} px tall` +
-          (now.total !== startTotal ? ` (was ${startTotal} px)` : ''));
+      else if (Date.now() - quietSince >= (first === false ? 3 * TOP_QUIET_MS : TOP_QUIET_MS)) {
+        note(j, `At the top after ${seconds(Date.now() - start)}: ${size}` +
+          (first === false ? `; the chat's first message has not appeared after ${seconds(3 * TOP_QUIET_MS)} without anything loading` : ''));
         return now;
       }
     } else {
@@ -477,8 +711,7 @@ async function waitWhileHidden(j) {
 async function addChatFiles(j, shown, complete, screenshot) {
   const files = [], fileErrors = [];
   let stopped = false;
-  const conversation = /^\/(?:.*\/)?c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
-    .exec(new URL(j.url).pathname)?.[1]?.toLowerCase();
+  const conversation = conversationOf(j.url);
   const skip = j.cancelled ? j.stopped : !conversation ? 'no conversation ID in the URL' : !complete && !shown.size ? 'no replies captured' : null;
   if (skip) {
     note(j, `Not looking for files the chat created: ${skip}`);
@@ -486,7 +719,7 @@ async function addChatFiles(j, shown, complete, screenshot) {
   }
   try {
     await ui(j, 'Looking for files the chat created…', {progress: 1, actions: ['stop']});
-    const found = await inject(j, pageChatFiles, [conversation, complete ? null : [...shown.keys()]]);
+    const found = await inject(j, pageConversation, [conversation, {onlyMessages: complete ? null : [...shown.keys()]}]);
     note(j, `Read ${found.messages} message(s) via ${found.via}: ${found.files.length} link(s) to files the chat created` +
       (complete ? '' : ' in the replies captured'));
     const urls = new Map(); // file -> download link
@@ -582,11 +815,16 @@ async function finish(j, {frames, images, imageErrors, files, fileErrors, info, 
     ...(reason ? {reason} : {}),
     order: 'Everything is numbered in reading order, top to bottom, so sorting the files by name puts them in order. ' +
       'NN-screenshot.png is a screenshot of the conversation. NN-image.* is the full-size original of an image shown ' +
-      'in it, numbered right after the screenshot where it first appears (its "after"). Each screenshot overlaps the ' +
+      'in it, numbered right after the screenshot where it first appears (its "after"). notShown marks an image that ' +
+      'was never on screen, because it is behind a tab or a list item to click, or ChatGPT showed the reply as plain ' +
+      'text: it follows the last screenshot showing the reply it belongs to (messageId). Each screenshot overlaps the ' +
       `previous one by about ${Math.round(OVERLAP * 100)}%; the last one may overlap more. overlapWithPrevious is the ` +
       'measured overlap in CSS px (multiply by devicePixelRatio for image pixels). blankPx marks a screenshot where part ' +
       'of the conversation had not rendered yet; sameAsPrevious marks one whose pixels never changed after scrolling ' +
-      '(the window was not being redrawn). Files the chat created and linked in its replies (sandbox:/mnt/data/... ' +
+      '(the window was not being redrawn). repliesNotDrawn marks a screenshot taken before ChatGPT had drawn the visual ' +
+      'blocks (cards, forms, rows of pictures) of that many replies, and plainTextBlocks one where it showed them as ' +
+      'plain text, without their pictures. startsReplyOver marks one that goes back to the start of a reply, because ' +
+      'ChatGPT drew it properly only after the previous screenshot. Files the chat created and linked in its replies (sandbox:/mnt/data/... ' +
       'links, such as an index.html it built) are under files/ with their names and folders; each entry in files lists ' +
       'the replies that link it (linkedFrom) and the first and last screenshot showing each reply (just one when a ' +
       'single screenshot shows it). When replies link ' +
@@ -594,7 +832,8 @@ async function finish(j, {frames, images, imageErrors, files, fileErrors, info, 
     devicePixelRatio: info?.dpr,
     viewport: {width: info?.viewportWidth, height: info?.viewportHeight},
     screenshots: frames.map(({n, key, file, ...rest}) => ({file, ...rest})),
-    images: images.map(({file, after, role, width, height, via}) => ({file, after: screenshot(after), role, width, height, via})),
+    images: images.map(({file, after, role, width, height, via, notShown}) =>
+      ({file, after: screenshot(after), role, width, height, via, ...(notShown ? {notShown} : {})})),
     ...(imageErrors.length ? {imageErrors: imageErrors.map(e => ({...e, after: screenshot(e.after)}))} : {}),
     files: files.map(({key, ...rest}) => rest),
     ...(fileErrors.length ? {fileErrors} : {}),
